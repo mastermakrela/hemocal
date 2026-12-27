@@ -3,8 +3,9 @@
 A CalDAV server for JavaScript: your own rows show up in Apple Calendar, and when someone drags an event, your row
 changes. **[Try it](https://hemocal.mastermakrela.com)** in the browser.
 
-It isn't on npm yet. Until then, with [Blood](https://blood-lang.org) installed,
-`cd js && bun run build && bun pm pack` makes a file to install.
+```sh
+bun add hemocal
+```
 
 Three functions put your data in the calendar app. Two more let people change it there:
 
