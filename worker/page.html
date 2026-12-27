@@ -30,17 +30,19 @@
     margin: auto;
     padding: 2.25rem 2.5rem;
   }
-  a, button { color: inherit; }
+  button { color: inherit; }
   :focus-visible { outline: 3px solid var(--red); outline-offset: 2px; }
 
   header { grid-area: head; display: flex; gap: 2rem; justify-content: space-between; align-items: start; }
   /* Room for a second line, so that a long change doesn't push the month down. */
-  header > div { min-height: clamp(5rem, 3.9rem + 3.4vw, 6.6rem); }
+  header > :first-child { min-height: clamp(5rem, 3.9rem + 3.4vw, 6.6rem); }
   h1 { max-width: 34em; font-size: clamp(1.4rem, 1rem + 1.4vw, 2.1rem); line-height: 1.2; font-weight: 600; letter-spacing: -0.015em; text-wrap: balance; overflow-wrap: anywhere; }
   #state { margin-top: 0.35rem; color: var(--soft); }
   #state.lost { color: var(--red); }
-  header a, button { flex: none; padding: 0.5rem 0.9rem; border: 1px solid var(--line); border-radius: 6px; background: var(--sheet); font: inherit; text-decoration: none; cursor: pointer; }
-  header a:hover, button:hover { border-color: var(--soft); }
+  #add { flex: none; max-width: 17rem; }
+  #add p { margin-top: 0.5rem; color: var(--soft); }
+  button { flex: none; padding: 0.5rem 0.9rem; border: 1px solid var(--line); border-radius: 6px; background: var(--sheet); font: inherit; cursor: pointer; }
+  button:hover { border-color: var(--soft); }
 
   main { grid-area: month; align-self: start; padding: 1.25rem 1.25rem 1.25rem 2.75rem; border-radius: 4px; background: var(--sheet); }
   nav { display: flex; gap: 0.5rem; align-items: center; margin-bottom: 1rem; }
@@ -71,6 +73,8 @@
   .done span { color: var(--soft); text-decoration: line-through; }
   aside time, aside p { display: block; color: var(--soft); }
   #calendars li::before { width: 1.2rem; border: 0; border-radius: 4px; background: var(--color); }
+  #devices li { display: flex; gap: 0.75rem; align-items: center; justify-content: space-between; padding-left: 0; }
+  #devices li::before { content: none; }
   [hidden] { display: none; }
 
   .fresh { animation: fresh 4s ease-out; border-radius: 4px; }
@@ -82,6 +86,7 @@
     header { display: grid; gap: 0.9rem; justify-items: start; }
     main { padding: 1rem; }
     aside { padding: 0 1rem; }
+    #add { max-width: none; }
   }
   /* Seven columns don't fit a phone: the same days become a list of those with something in them. */
   @media (max-width: 44rem) {
@@ -102,7 +107,10 @@
     <h1 aria-live="polite">Change something in Calendar and it shows up here.</h1>
     <p id="state">Loading</p>
   </div>
-  <a href="/iphone.mobileconfig">Add to iPhone</a>
+  <div id="add" hidden>
+    <button></button>
+    <p role="status"></p>
+  </div>
 </header>
 <main>
   <nav>
@@ -123,6 +131,10 @@
   <section id="legend" hidden>
     <h2>Calendars</h2>
     <ul id="calendars"></ul>
+  </section>
+  <section id="devices" hidden>
+    <h2>Devices</h2>
+    <ul></ul>
   </section>
 </aside>
 
@@ -443,12 +455,60 @@ async function watch() {
   timer = setTimeout(watch, 2000);
 }
 
+// ---- Devices
+
+/** The device this page is open on, and what to do after the button. iPads say they're a Mac. */
+const [device, hint] =
+  /Android/.test(navigator.userAgent) ? ["Android", "This needs the app DAVx⁵. Once it opens, create the account and turn on your calendars."]
+  : /iPhone|iPad/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1) ? [/iPhone/.test(navigator.userAgent) ? "iPhone" : "iPad", "Allow the download. Then open Settings, tap Profile Downloaded, and tap Install."]
+  : /Macintosh/.test(navigator.userAgent) ? ["Mac", "Open the downloaded file. Then install it in System Settings, General, Device Management."]
+  : [];
+
+async function devices(method = "GET", id = "", body) {
+  const response = await fetch(`${location.origin}/-/devices${id}`, { method, body: body && JSON.stringify(body), headers: body && { "Content-Type": "application/json" } });
+  if (!response.ok) throw Object.assign(new Error(`${method} devices: ${response.status}`), { status: response.status });
+  return response;
+}
+
+async function showDevices() {
+  const list = await (await devices()).json();
+  $("add").hidden = !device;
+  $("devices").hidden = !list.length;
+  $("devices").querySelector("ul").replaceChildren(...list.map(({ id, name, added }) => {
+    const remove = make("button", "", "Remove");
+    remove.setAttribute("aria-label", `Remove ${name}`);
+    remove.onclick = async () => {
+      if (!confirm(`Remove “${name}”? Its calendar stops syncing.`)) return;
+      await devices("DELETE", `/${id}`).then(showDevices).catch(report);
+    };
+    return make("li", "", make("span", "", name, make("time", "", say({ day: "numeric", month: "long", hour: "2-digit", minute: "2-digit" }).format(added))), remove);
+  }));
+}
+
+$("add").querySelector("button").textContent = `Add to ${device}`;
+$("add").querySelector("button").onclick = async () => {
+  try {
+    const { token } = await (await devices("POST", "", { name: device })).json();
+    const file = `${location.origin}/-/setup/${token}`;
+    // An intent, because Chrome then offers the app in the Play Store if it isn't installed.
+    location.href = device === "Android" ? `intent://setup?config=${encodeURIComponent(`${file}.json`)}#Intent;scheme=davx5;package=at.bitfire.davdroid;end` : `${file}.mobileconfig`;
+    $("add").querySelector("p").textContent = hint;
+    setTimeout(lookAtDevices, 2000); // It's in the list once it has fetched the file.
+  } catch (error) {
+    report(error);
+  }
+};
+// Signed in with a device's password, there's nothing to manage.
+const lookAtDevices = () => document.hidden || showDevices().catch((error) => error.status === 403 || report(error));
+
 $("back").onclick = () => enqueue(() => turnTo(new Date(month.getFullYear(), month.getMonth() - 1, 1)));
 $("next").onclick = () => enqueue(() => turnTo(new Date(month.getFullYear(), month.getMonth() + 1, 1)));
 $("now").onclick = () => enqueue(() => turnTo(new Date()));
 document.addEventListener("visibilitychange", watch);
+document.addEventListener("visibilitychange", lookAtDevices);
 for (let i = 0; i < 7; i++) document.querySelector(".names").append(make("span", "", say({ weekday: "short" }).format(new Date(2024, 0, 1 + i))));
 month = new Date(new Date().getFullYear(), new Date().getMonth(), 1);
 watch();
+lookAtDevices();
 </script>
 </html>

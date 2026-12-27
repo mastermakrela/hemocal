@@ -112,3 +112,37 @@ export interface Options {
  * own error handling; calendar apps keep what they have and try again later.
  */
 export function caldav(calendars: Calendars, options?: Options): (request: Request) => Promise<Response>;
+
+/** One account on one device. */
+export interface Account {
+  /** Your server's https address, with its `base`. */
+  url: string | URL;
+  user: string;
+  /** Make a new one for each device, with `crypto.randomUUID()` for example, so that you can take it back. */
+  password: string;
+}
+
+/**
+ * The file that adds the account to an iPhone, iPad or Mac. Open it in Safari, then install it in Settings.
+ *
+ * It says only which host to ask. The device finds a `base` through `/.well-known/caldav`.
+ */
+export function appleProfile(account: Account & {
+  /** What the account is called on the device. The default is the host. */
+  name?: string;
+  /** Without it, the device says that the profile is "Not Signed". */
+  sign?: {
+    /** PEM: your certificate, then the intermediate ones that lead to an authority Apple trusts. Its name is shown. */
+    certificate: string;
+    /** PEM: the RSA key of the first one, as PKCS #8 (`BEGIN PRIVATE KEY`). */
+    key: string;
+  };
+}): Promise<Response>;
+
+/**
+ * The file that adds the account to Android, through the app DAVx⁵ 4.5.22 or newer. Open it there with a link to
+ * `davx5://setup?config=` and its address, encoded.
+ *
+ * DAVx⁵ fetches that address without signing in, so make it impossible to guess and let it expire soon.
+ */
+export function davx5Setup(account: Account): Response;

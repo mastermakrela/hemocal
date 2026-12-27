@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
-import { caldav } from "./index.js";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { appleProfile, caldav, davx5Setup } from "./index.js";
 
 const wait = (ms) => new Promise((done) => setTimeout(done, ms));
 
@@ -113,5 +115,41 @@ test("under a path, and without support for pausing", async () => {
     await expect(send(caldav(shifts(1)), "PROPFIND", "/me/")).rejects.toThrow("login returned a promise");
   } finally {
     WebAssembly.Suspending = Suspending;
+  }
+});
+
+test("setup files carry the account", async () => {
+  const account = { url: "https://cal.example.com:8443/caldav", user: "a&b", password: "<key>" };
+  const profile = await appleProfile({ ...account, name: "Shifts & more" });
+  expect(profile.headers.get("content-type")).toBe("application/x-apple-aspen-config");
+  const text = await profile.text();
+  for (const [key, value] of [["HostName", "<string>cal.example.com"], ["Port", "<integer>8443"], ["Username", "<string>a&#38;b"], ["Password", "<string>&#60;key&#62;"], ["AccountDescription", "<string>Shifts &#38; more"]])
+    expect(text).toContain(`<key>CalDAV${key}</key>${value}<`);
+  expect(text).toContain("<string>com.example.cal.caldav.a&#38;b</string>");
+  expect(await (await appleProfile({ ...account, url: "https://example.com" })).text()).toContain("<integer>443<");
+
+  expect(await davx5Setup(account).json()).toEqual({ baseRoot: account.url, basicAuth: { username: "a&b", password: "<key>" } });
+});
+
+test("OpenSSL accepts a signed profile, and refuses it once it's changed", async () => {
+  const dir = mkdtempSync(`${tmpdir()}/hemocal-`);
+  const openssl = (...args) => Bun.spawnSync(["openssl", ...args], { cwd: dir, stderr: "pipe" });
+  try {
+    const make = (name, ...more) => openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-keyout", `${name}.key`, "-out", `${name}.pem`, "-subj", `/CN=${name}`, ...more);
+    make("root");
+    make("middle", "-CA", "root.pem", "-CAkey", "root.key", "-addext", "basicConstraints=critical,CA:TRUE");
+    make("leaf", "-CA", "middle.pem", "-CAkey", "middle.key", "-addext", "basicConstraints=critical,CA:FALSE");
+    const read = (name) => Bun.file(`${dir}/${name}`).text();
+    const sign = { certificate: (await read("leaf.pem")) + (await read("middle.pem")), key: await read("leaf.key") };
+    const bytes = new Uint8Array(await (await appleProfile({ url: "https://example.com", user: "me", password: "secret", sign })).arrayBuffer());
+    const verify = async () => (await Bun.write(`${dir}/profile`, bytes), openssl("cms", "-verify", "-inform", "der", "-in", "profile", "-CAfile", "root.pem", "-purpose", "any"));
+
+    const good = await verify();
+    expect(good.stderr.toString()).toContain("successful");
+    expect(good.stdout.toString()).toContain("<string>secret</string>");
+    bytes[Buffer.from(bytes).indexOf("secret")] ^= 1;
+    expect((await verify()).exitCode).not.toBe(0);
+  } finally {
+    rmSync(dir, { recursive: true });
   }
 });

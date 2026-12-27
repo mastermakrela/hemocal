@@ -34,4 +34,6 @@ const html = readFileSync(here("index.html"), "utf8")
   .replace("/* SCRIPT */", () => script);
 await Bun.write(here("dist/index.html"), html);
 await Bun.write(here("dist/preview.png"), Bun.file(here("preview.png")));
+await Bun.write(here("dist/llms.txt"), Bun.file(here("llms.txt")));
+await Bun.write(here("dist/index.md"), Bun.file(here("../js/README.md")));
 console.log(`site/dist/index.html: ${Math.round(html.length / 1024)} KB`);

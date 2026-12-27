@@ -55,6 +55,9 @@ pub fn setup(users: [u8]) needs { Js } {
     write("CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY)", [])
     write("CREATE TABLE IF NOT EXISTS calendars (owner TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL, components TEXT NOT NULL, color TEXT NOT NULL, description TEXT NOT NULL, position TEXT NOT NULL, timezone TEXT NOT NULL, transparent INTEGER NOT NULL, shares TEXT NOT NULL, created INTEGER NOT NULL, version INTEGER NOT NULL, PRIMARY KEY (owner, id))", [])
     write("CREATE TABLE IF NOT EXISTS events (owner TEXT NOT NULL, calendar TEXT NOT NULL, name TEXT NOT NULL, ics TEXT NOT NULL, version INTEGER NOT NULL, deleted INTEGER NOT NULL, PRIMARY KEY (owner, calendar, name))", [])
+    // A password for each device, as a hash, and the links that put one on a device. `index.js` fills both.
+    write("CREATE TABLE IF NOT EXISTS devices (id INTEGER PRIMARY KEY AUTOINCREMENT, user TEXT NOT NULL, name TEXT NOT NULL, hash TEXT NOT NULL UNIQUE, added INTEGER NOT NULL)", [])
+    write("CREATE TABLE IF NOT EXISTS links (token TEXT PRIMARY KEY, user TEXT NOT NULL, name TEXT NOT NULL, password TEXT NOT NULL, expires INTEGER NOT NULL)", [])
     if run("SELECT seq FROM state", []).is_empty() { write("INSERT INTO state VALUES (1)", []) }
     let list = (try std.json.decode<Vec<User>>(std.text.from_utf8_lossy(users))).ok() ?? []
     for u in list {
@@ -84,7 +87,9 @@ priv layer caldav.Calendars.Sqlite(users: Vec<User>): caldav.Calendars needs { J
     fn login(user: str, password: str) -> bool {
         let good = false
         for u in users {
-            if u.id == user && !u.password.is_empty() && std.crypto.ct_eq(password, u.password) { good = true }
+            if u.id != user || u.password.is_empty() { continue }
+            if std.crypto.ct_eq(password, u.password) { good = true }
+            else if !run("SELECT 1 FROM devices WHERE user = ? AND hash = ?", [user.clone(), std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(password)))]).is_empty() { good = true }
         }
         good
     }

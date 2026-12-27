@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import wasm from "./caldav.wasm";
 import page from "./page.html";
+import { appleProfile, davx5Setup } from "../js/setup.js";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -17,39 +18,10 @@ function webPage() {
   });
 }
 
-/** Adds the account to an iPhone, iPad or Mac, with the login this request came with. */
-function profile(request) {
-  const { hostname, port } = new URL(request.url);
-  const login = decoder.decode(Uint8Array.from(atob(request.headers.get("authorization").slice(6).trim()), (c) => c.charCodeAt(0)));
-  const colon = login.indexOf(":");
-  const xml = (text) => text.replace(/[&<>]/g, (c) => `&#${c.charCodeAt(0)};`);
-  const user = xml(login.slice(0, colon));
-  // The same identifier every time, so that installing it again replaces the account.
-  const id = `${hostname.split(".").reverse().join(".")}.caldav.${user}`;
-  const common = (type, id) => `<key>PayloadType</key><string>${type}</string><key>PayloadVersion</key><integer>1</integer>
-    <key>PayloadIdentifier</key><string>${id}</string><key>PayloadUUID</key><string>${crypto.randomUUID()}</string>
-    <key>PayloadDisplayName</key><string>Calendar (${hostname})</string>`;
-  const body = `<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  ${common("Configuration", id)}
-  <key>PayloadContent</key><array><dict>
-    ${common("com.apple.caldav.account", `${id}.account`)}
-    <key>CalDAVAccountDescription</key><string>${hostname}</string>
-    <key>CalDAVHostName</key><string>${hostname}</string>
-    <key>CalDAVPort</key><integer>${port || 443}</integer>
-    <key>CalDAVUseSSL</key><true/>
-    <key>CalDAVUsername</key><string>${user}</string>
-    <key>CalDAVPassword</key><string>${xml(login.slice(colon + 1))}</string>
-  </dict></array>
-</dict></plist>
-`;
-  return new Response(body, {
-    headers: { "Content-Type": "application/x-apple-aspen-config", "Content-Disposition": 'attachment; filename="calendar.mobileconfig"', "Cache-Control": "no-store" },
-  });
-}
+const sha256 = async (text) => Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(text))), (b) => b.toString(16).padStart(2, "0")).join("");
 
-const PAGES = { "/": webPage, "/iphone.mobileconfig": profile };
+/** How long the link that sets up a device works. */
+const LINK_MS = 10 * 60_000;
 
 /** All calendars of one server, next to the Blood code that serves them. */
 export class CalendarStore extends DurableObject {
@@ -91,7 +63,62 @@ export class CalendarStore extends DurableObject {
     return this.response;
   }
 
+  /** The user whose own password this request came with. A device's password isn't enough to add or remove devices. */
+  async owner(request) {
+    const login = decoder.decode(Uint8Array.from(atob(request.headers.get("authorization")?.match(/^Basic +(\S+)/i)?.[1] ?? ""), (c) => c.charCodeAt(0)));
+    const colon = login.indexOf(":");
+    const user = this.users.find((u) => u.id === login.slice(0, colon));
+    if (user?.password && (await sha256(user.password)) === (await sha256(login.slice(colon + 1)))) return user.id;
+  }
+
+  /** Each device signs in with a password of its own, so that one can be removed without touching the others. */
+  async devices(request) {
+    const { sql } = this.ctx.storage;
+    const { origin, pathname } = new URL(request.url);
+    const route = `${request.method} ${pathname}`;
+
+    // Without a login, because DAVx⁵ has none yet. Safari may ask twice, so the link works until it expires.
+    const [, token, type] = route.match(/^GET \/-\/setup\/([\w-]+)\.(mobileconfig|json)$/) ?? [];
+    if (token) {
+      const [link] = sql.exec("SELECT user, name, password FROM links WHERE token = ? AND expires > ?", token, Date.now()).toArray();
+      if (!link) return new Response("This link has expired. Go back to the calendar and add the device again.\n", { status: 410 });
+      const { user, name, password } = link;
+      sql.exec("INSERT OR IGNORE INTO devices (user, name, hash, added) VALUES (?, ?, ?, ?)", user, name, await sha256(password), Date.now());
+      if (type === "json") return davx5Setup({ url: origin, user, password });
+      const { PROFILE_CERTIFICATE: certificate, PROFILE_KEY: key } = this.env;
+      return appleProfile({ url: origin, user, password, sign: certificate && key && { certificate, key } });
+    }
+
+    if (!request.headers.has("authorization")) return new Response("Sign in\n", { status: 401, headers: { "WWW-Authenticate": 'Basic realm="CalDAV", charset="UTF-8"' } });
+    const user = await this.owner(request);
+    if (!user) return new Response("Sign in with your own password\n", { status: 403 });
+
+    if (route === "GET /-/devices") return Response.json(sql.exec("SELECT id, name, added FROM devices WHERE user = ? ORDER BY added", user).toArray(), { headers: { "Cache-Control": "no-store" } });
+    // The browser adds the login to requests from other websites too, but lets only this one send JSON.
+    if (route === "POST /-/devices" && request.headers.get("content-type") === "application/json") {
+      const { name } = await request.json();
+      const token = crypto.randomUUID(), expires = Date.now() + LINK_MS;
+      sql.exec("INSERT INTO links (token, user, name, password, expires) VALUES (?, ?, ?, ?, ?)", token, user, String(name).slice(0, 40), crypto.randomUUID(), expires);
+      await this.ctx.storage.setAlarm(expires);
+      return Response.json({ token });
+    }
+    const [, id] = route.match(/^DELETE \/-\/devices\/(\d+)$/) ?? [];
+    if (id) {
+      sql.exec("DELETE FROM devices WHERE id = ? AND user = ?", id, user);
+      sql.exec("DELETE FROM links WHERE user = ?", user); // One that still works would add it again.
+      return new Response(null, { status: 204 });
+    }
+    return new Response("Not found\n", { status: 404 });
+  }
+
+  /** Links hold a password, so they go as soon as they stop working. */
+  alarm() {
+    this.ctx.storage.sql.exec("DELETE FROM links WHERE expires <= ?", Date.now());
+  }
+
   async fetch(request) {
+    // Calendar apps never ask for this path.
+    if (new URL(request.url).pathname.startsWith("/-/")) return this.devices(request);
     const body = await request.text();
     const input = {
       request: {
@@ -106,8 +133,7 @@ export class CalendarStore extends DurableObject {
     try {
       const { status, headers, body } = this.ctx.storage.transactionSync(() => this.call("handle", input));
       // The library has nothing to GET here, but it has checked the login: without one this is a 401.
-      const extra = request.method === "GET" && status === 405 && PAGES[input.request.path];
-      if (extra) return extra(request);
+      if (request.method === "GET" && status === 405 && input.request.path === "/") return webPage();
       return new Response(body || null, { status, headers: headers.map((h) => [h.name, h.value]) });
     } catch (error) {
       // A trap leaves the instance in an unknown state. An error makes clients retry; an empty

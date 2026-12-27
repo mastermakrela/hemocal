@@ -1,0 +1,79 @@
+# hemocal
+
+> A CalDAV server for JavaScript. You write functions that read and write your own data, and it shows up as a calendar in Apple Calendar, on Android and in other calendar apps, where people can edit it. Install it with `bun add hemocal` or `npm install hemocal`.
+
+This page is for coding agents that add hemocal to somebody's app. Read the guide below for the code. Then go through these lists: each point is something that fails quietly or that only shows up on a real phone.
+
+### Before you write code
+
+- **Choose where it runs.** `caldav()` returns a function from `Request` to `Promise<Response>`. The host has to pass on the methods `PROPFIND`, `REPORT`, `PROPPATCH`, `MKCALENDAR`, `PUT` and `DELETE` with their bodies unread. Cloudflare Workers, `Bun.serve`, `Deno.serve` and SvelteKit 2 do. Next.js route handlers answer 405. If the framework is in the way, run the calendar as a separate Worker or server on the same database.
+- **SvelteKit 3 blocks deleting.** Its cross-site check refuses a `DELETE` without an `Origin`. The only setting for it, `csrf: { trustedOrigins: ["*"] }`, turns the check off for the whole app. Ask the user before you do that, or use a separate Worker.
+- **Choose what an event is.** Your own columns keep title, time, place and notes. Alerts, guests, links and repeats are only in `event.ics`. Either store `ics` too and return `{ id, ics }`, or refuse repeating events with `repeats ? false : …`. Otherwise a weekly event is saved as a single one.
+- **Choose what people may do.** Leave out `save` and `delete` if they should only look; the calendar is then read-only in their app. If they may move events but not add any, look up the `id` in `save` and return `false` when there's no such row. The app gets a 403 and shows an error. Ask the user if the task doesn't say.
+
+### Mistakes that are easy to make
+
+- **https only.** Over plain http, macOS never sends the password and says it can't verify the account. That includes `http://localhost`: use a tunnel, a local proxy with a trusted certificate, or a deployed address to try it in Calendar.
+- **Your app's own sign-in must let it through.** Middleware that redirects to `/login`, Cloudflare Access, bot checks and captchas all break it. Calendar apps only know a user name and password, sent with every request.
+- **`/.well-known/caldav` has to reach the same function**, at the root of the host, when you use `base`. Without it, devices can't find the server.
+- **Folders end in a slash.** Don't let the framework redirect `/caldav/` to `/caldav`. In SvelteKit, that's `export const trailingSlash = "ignore"`.
+- **The `id` column has to take text**, unless `save` refuses new events. For a new event the calendar app makes up the id, usually a UUID. Keep it exactly as it comes and make it unique for each calendar. Store `uid` too: a few apps use a different one.
+- **`save` is for new and changed events**, so make it an upsert. Return `false` to refuse, which the app sees as a 403. Throw only for real errors: the app then tries again later.
+- **Check the owner in your queries.** The guide's first example has a single user. With several, filter by `user` in `events`, `save` and `delete`. The app picks the id, so a plain upsert would let one person overwrite another's row; the guide shows how to prevent it.
+- **Times without a zone are read in the server's zone**, which is UTC on Workers. Store UTC, or return `Date` objects. `save` gets `Date` objects: write them back in the format your column already has. SQLite can't take a `Date`, so use `start.toISOString()` there.
+- **One bad row breaks the whole calendar.** Every event needs an `id`, a `start` and an `end` that `new Date()` can read. Leave out rows without them in the query.
+- **All-day events end on the day after the last one.** Only the UTC dates of `start` and `end` count.
+- **Without `version`, every check reads all events.** Give each calendar a `version` that goes up with every change, also with deletes and with changes from your own app. For `changes`, remember which ids were deleted and when.
+- **There is no push.** A change in your app shows up when the device next asks, which can take minutes. Tell the user.
+- **`login` runs with every request.** With random passwords for each device, a SHA-256 hash is enough. A slow hash such as bcrypt makes syncing slow.
+- **An engine that can't pause WebAssembly needs plain functions**, not async ones. The error says so: "can't pause WebAssembly". It worked in Cloudflare Workers, Node 24.22, Deno 2.9.9 and Bun 1.5.0; older ones may not.
+- **`people` turns on sharing and invitations.** It also needs `saveCalendar`, and events kept as `ics`.
+- **`wrangler dev` answers 501 to `MKCALENDAR`**, so creating a calendar fails there. It works when deployed.
+
+### Getting it onto phones
+
+- Never ask people for a server address, or for the password of your app. After they sign in to your app, make a random password for this one device, store only its hash, and hand it over inside a setup file. Show a list where they can remove devices.
+- Make the device when somebody presses the button, not when the page loads or the file is fetched: Safari may fetch it twice. An address that expires after a few minutes works for both systems. It can keep the password in plain text until then, if you delete it afterwards.
+- `url` has to be the public https address. Behind a proxy, `request.url` is often something else, so take it from your settings. An `http` address isn't refused, but no device will connect.
+- **iPhone, iPad, Mac:** a link to an address that returns `appleProfile()`. On iPhone and iPad it has to be opened in Safari. People then install it in Settings, under Profile Downloaded, within 8 minutes. Tell them so next to the button: it can't be one tap.
+- **Android** has no CalDAV of its own. People need the app DAVx⁵ 4.5.22 or newer (free on F-Droid, paid on Google Play). Link to `davx5://setup?config=` and the encoded address that returns `davx5Setup()`. DAVx⁵ fetches it without signing in, so put a random token in the address and let it expire after a few minutes.
+- **Google Calendar and Outlook can't add a CalDAV account.** On Android, Google's app does show calendars that DAVx⁵ has put on the phone.
+- The setup files contain a password: don't cache them and don't log them.
+
+### What the user has to do
+
+You can't do these. Tell the user early, and say which are optional.
+
+1. Provide an https address that phones can reach.
+2. Optional, but without it iPhones warn that the profile is "Not Signed": get a certificate. You can make the key and the request with the `openssl` commands in the guide. The user uploads the request at developer.apple.com and downloads the certificate, which needs a paid Apple developer account. The certificate of a website works too, if its key is RSA. It runs out, so write down when to renew it.
+3. Put the key and the certificate in the host's secrets, never in the repository.
+4. Try it on a real iPhone, and on Android if it matters. The iOS simulator accepts the account but doesn't sync.
+
+### Check your work
+
+Run these against the server before you say it's done. `$URL` is its https address with the `base`, ending in a slash.
+
+```sh
+curl -si -X PROPFIND "$URL"                                    # 401, with WWW-Authenticate: Basic
+curl -si -X PROPFIND "https://HOST/.well-known/caldav"         # a redirect to the base
+curl -s -u USER:PASSWORD -X PROPFIND -H "Depth: 1" "$URL"USER/          # 207, lists the calendars
+curl -s -u USER:PASSWORD -X PROPFIND -H "Depth: 1" "$URL"USER/CALENDAR/ # 207, lists the events
+printf 'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:test\r\nBEGIN:VEVENT\r\nUID:test-1\r\nDTSTAMP:20270101T000000Z\r\nDTSTART:20270104T090000Z\r\nDTEND:20270104T100000Z\r\nSUMMARY:Test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n' |
+  curl -si -u USER:PASSWORD -T - -H "Content-Type: text/calendar" "$URL"USER/CALENDAR/test-1.ics   # 201, and the row is there
+curl -si -u USER:PASSWORD -X DELETE "$URL"USER/CALENDAR/test-1.ics                                 # 204, and the row is gone
+```
+
+Use a test calendar for the last two. Then add the account in a real calendar app, move an event there and look at the row.
+
+## Docs
+
+- [Guide](https://hemocal.mastermakrela.com/index.md): The code: a first server, SvelteKit, setup files for phones, signing with a certificate
+- [Every function and field](https://raw.githubusercontent.com/mastermakrela/hemocal/main/js/index.d.ts): TypeScript types with comments, also in the package as `index.d.ts`
+
+## Examples
+
+- [Device passwords and setup links](https://raw.githubusercontent.com/mastermakrela/hemocal/main/worker/index.js): Cloudflare Worker with links that expire, signed profiles, and a list to remove devices. Its calendars come from Blood code, so it doesn't call `caldav()`
+
+## Optional
+
+- [Repository](https://github.com/mastermakrela/hemocal): Using the library from Blood, running the example server, what isn't supported

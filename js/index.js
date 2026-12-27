@@ -1,5 +1,7 @@
 import wasm from "#wasm";
 
+export { appleProfile, davx5Setup } from "./setup.js";
+
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 

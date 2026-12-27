@@ -87,14 +87,21 @@ The calendars are stored in the EU; `JURISDICTION` in `wrangler.jsonc` can't be 
 Open the server's address in a browser and sign in to see the web page. `worker/page.html` is a CalDAV client itself:
 it needs nothing from the server that Calendar doesn't use, and asks for changes every 2 seconds while it's visible.
 
-On an iPhone, open the page in Safari and tap Add to iPhone. That downloads a profile with the login in it; install it
-in Settings. iOS calls it "Not Signed", which is right. Don't pass the file on: it contains the password.
+To add a device, open the page on it and press the button at the top. It gets a password of its own, so you can remove
+it under Devices without touching the others. That takes the password from `CALDAV_USERS`; a device's own can't do it.
 
-On a Mac, in Calendar, choose Add Account, Other CalDAV Account, Manual, and enter the server's `https://` address.
-Turn on Reminders for the account in System Settings, Internet Accounts.
+- **iPhone, iPad and Mac** download a profile with the login in it. Use Safari on iPhone and iPad, then install it in
+  Settings. iOS warns that it isn't signed, unless you give the Worker a
+  [certificate](js/README.md#on-somebodys-phone): `bunx wrangler secret put PROFILE_CERTIFICATE < certificate.pem`, and
+  `PROFILE_KEY < key.pem`.
+- **Android** opens the app [DAVx⁵](https://www.davx5.com), or its page in the Play Store. Create the account and turn on
+  the calendar there; it then shows up in the phone's own calendar app.
+
+By hand on a Mac, in Calendar, choose Add Account, Other CalDAV Account, Manual, and enter the server's `https://`
+address. Turn on Reminders for the account in System Settings, Internet Accounts.
 **It has to be https**: over plain http macOS never sends the password and says it can't verify the account.
 
-`blood test` runs the tests, and `bun test` in `js/` the ones for JavaScript.
+`blood test` runs the tests, and `bun test` the ones for JavaScript and for adding devices.
 
 ## Limits
 
@@ -107,7 +114,7 @@ Turn on Reminders for the account in System Settings, Internet Accounts.
   [workerd#6877](https://github.com/cloudflare/workerd/issues/6877)). A deployed Worker gets the request and creates it.
 - An event can be up to 1.9 MB in the Worker's store.
 
-Tested with Calendar and Reminders on macOS 27.4.
+Tested with Calendar and Reminders on macOS 27.4, and with DAVx⁵ 4.5.24 on Android 16.
 
 ## License
 
