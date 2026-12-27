@@ -15,8 +15,9 @@ events, sharing, invitations and free/busy.
 
 ## In JavaScript
 
-It isn't on npm yet. Until then, with [Blood](https://blood-lang.org) installed,
-`cd js && bun run build && bun pm pack` makes a file to install.
+```sh
+bun add hemocal
+```
 
 [js/README.md](js/README.md) has the five functions you write, and how to run it on Cloudflare Workers, Bun, Deno and
 in SvelteKit.
