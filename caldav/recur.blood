@@ -1,0 +1,446 @@
+/// Recurrence rules (RFC 5545 §3.3.10) and time zones as the file itself describes them.
+///
+/// Local times are Unix seconds that read as the wall clock in UTC.
+namespace caldav
+
+priv const DAY: i64 = 86_400
+
+/// Work allowed for one rule. A file can ask for every second of a century.
+priv const MAX_STEPS: u64 = 50_000
+
+@derive(Copy, Eq, Show)
+priv enum Freq { Yearly, Monthly, Weekly, Daily, Hourly, Minutely, Secondly }
+
+/// `2TU` is the second Tuesday, `-1TU` the last; `nth` 0 is every one.
+@derive(Copy, Eq, Show)
+priv struct WeekdayRule {
+    nth: i64
+    /// Monday is 0.
+    day: i64
+}
+
+priv struct Rule {
+    freq: Freq
+    interval: i64
+    count: Option<i64>
+    until: Option<str>
+    month: Vec<i64>
+    week: Vec<i64>
+    yearday: Vec<i64>
+    monthday: Vec<i64>
+    weekday: Vec<WeekdayRule>
+    hour: Vec<i64>
+    minute: Vec<i64>
+    second: Vec<i64>
+    setpos: Vec<i64>
+    week_start: i64
+}
+
+priv const WEEKDAYS: [str; 7] = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"]
+
+priv fn weekday_named(name: str) -> i64 fails { std.Malformed } {
+    for i in 0..7 {
+        if WEEKDAYS[i] == name { return i.to_i64() }
+    }
+    fail malformed()
+}
+
+/// Comma-separated whole numbers, each within ±`max`.
+priv fn numbers(text: str, max: i64) -> Vec<i64> fails { std.Malformed } {
+    let out: Vec<i64> = []
+    for part in text.split(",") {
+        let negative = part.starts_with("-")
+        let bare = if negative || part.starts_with("+") { part[1..].clone() } else { part.clone() }
+        let n = digits(bare) ?? max + 1
+        if n > max { fail malformed() }
+        out.push(if negative { 0 - n } else { n })
+    }
+    out
+}
+
+priv fn rule_of(text: str) -> Rule fails { std.Malformed } {
+    let r = Rule { freq: .Daily, interval: 1, count: .None, until: .None, month: [], week: [], yearday: [], monthday: [], weekday: [], hour: [], minute: [], second: [], setpos: [], week_start: 0 }
+    let has_freq = false
+    for part in std.text.upper(text.trim()).split(";") {
+        if part.is_empty() { continue }
+        let cut = part.find("=") catch { NotFound { .. } => fail malformed() }
+        let value = part[cut + 1..].clone()
+        match part[0..cut].clone() {
+            "FREQ" => {
+                has_freq = true
+                r.freq = match value {
+                    "YEARLY" => .Yearly,
+                    "MONTHLY" => .Monthly,
+                    "WEEKLY" => .Weekly,
+                    "DAILY" => .Daily,
+                    "HOURLY" => .Hourly,
+                    "MINUTELY" => .Minutely,
+                    "SECONDLY" => .Secondly,
+                    _ => fail malformed(),
+                }
+            },
+            "INTERVAL" => {
+                r.interval = numbers(value, 100_000)?[0]
+                if r.interval < 1 { fail malformed() }
+            },
+            "COUNT" => { r.count = .Some(numbers(value, 999_999_999)?[0]) },
+            "UNTIL" => { r.until = .Some(value) },
+            "BYMONTH" => { r.month = numbers(value, 12)? },
+            "BYWEEKNO" => { r.week = numbers(value, 53)? },
+            "BYYEARDAY" => { r.yearday = numbers(value, 366)? },
+            "BYMONTHDAY" => { r.monthday = numbers(value, 31)? },
+            "BYHOUR" => { r.hour = numbers(value, 23)? },
+            "BYMINUTE" => { r.minute = numbers(value, 59)? },
+            "BYSECOND" => { r.second = numbers(value, 60)? },
+            "BYSETPOS" => { r.setpos = numbers(value, 366)? },
+            "WKST" => { r.week_start = weekday_named(value)? },
+            "BYDAY" => {
+                for d in value.split(",") {
+                    if d.len() < 2 || !std.text.is_ascii(d) { fail malformed() }
+                    let at = d.len() - 2
+                    let nth = if at == 0 { 0 } else { numbers(d[0..at], 53)?[0] }
+                    r.weekday.push(WeekdayRule { nth, day: weekday_named(d[at..])? })
+                }
+            },
+            _ => {},
+        }
+    }
+    if !has_freq { fail malformed() }
+    r
+}
+
+/// Monday is 0.
+priv fn weekday_of(day: i64) -> i64 { std.i64.rem_floor(day + 3, 7) }
+
+priv fn day_number(year: i64, month: i64, day: i64) -> i64 {
+    // Howard Hinnant's days_from_civil, for any day so that `day` may run past the month.
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = std.i64.div_floor(y, 400)
+    let yoe = y - era * 400
+    let shifted = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * shifted + 2) / 5
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468 + day - 1
+}
+
+priv fn month_length(year: i64, month: i64) -> i64 {
+    if month == 12 { return 31 }
+    day_number(year, month + 1, 1) - day_number(year, month, 1)
+}
+
+/// Whether `n`, or `n` counted from the end of `length`, is listed. No list allows everything.
+priv fn allows(list: Vec<i64>, n: i64, length: i64) -> bool {
+    if list.is_empty() { return true }
+    for x in list {
+        if x == n || x < 0 && x + length + 1 == n { return true }
+    }
+    false
+}
+
+/// ISO week `day` is in when weeks start on `first`, with the number of weeks in that year.
+/// `.None` when the week belongs to another year than `year`.
+priv fn week_in(year: i64, day: i64, first: i64) -> Option<(i64, i64)> {
+    let start = week_one(year, first)
+    let next = week_one(year + 1, first)
+    if day < start || day >= next { return .None }
+    .Some(((day - start) / 7 + 1, (next - start) / 7))
+}
+
+/// The first day of the week that holds at least four days of `year`.
+priv fn week_one(year: i64, first: i64) -> i64 {
+    let jan4 = day_number(year, 1, 4)
+    jan4 - std.i64.rem_floor(weekday_of(jan4) - first, 7)
+}
+
+priv fn day_matches(r: Rule, day: i64) -> bool {
+    let d = std.time.civil_from_days(day)
+    let year = d.year.to_i64()
+    let month = d.month.to_i64()
+    let of_month = d.day.to_i64()
+    if !allows(r.month, month, 12) { return false }
+    let year_start = day_number(year, 1, 1)
+    let year_length = day_number(year + 1, 1, 1) - year_start
+    if !allows(r.yearday, day - year_start + 1, year_length) { return false }
+    let length = month_length(year, month)
+    if !allows(r.monthday, of_month, length) { return false }
+    if !r.week.is_empty() {
+        // The first and last days of a year can be in a week of the year next to it.
+        let hit = false
+        for y in year - 1..year + 2 {
+            if week_in(y, day, r.week_start) is .Some(w) { hit = allows(r.week, w.0, w.1) }
+        }
+        if !hit { return false }
+    }
+    if r.weekday.is_empty() { return true }
+    let in_month = r.freq is .Monthly || r.freq is .Yearly && !r.month.is_empty()
+    for w in r.weekday {
+        if w.day != weekday_of(day) { continue }
+        if w.nth == 0 || !(r.freq is .Monthly | .Yearly) { return true }
+        let at = if in_month { of_month } else { day - year_start + 1 }
+        let total = if in_month { length } else { year_length }
+        if w.nth == (at - 1) / 7 + 1 || w.nth == 0 - ((total - at) / 7 + 1) { return true }
+    }
+    false
+}
+
+/// The rule's parts that `start` stands in for (§3.3.10, "information … is taken from DTSTART").
+priv fn filled(move r: Rule, start: i64) -> Rule {
+    let day = std.i64.div_floor(start, DAY)
+    let d = std.time.civil_from_days(day)
+    let secs = std.i64.rem_floor(start, DAY)
+    if r.yearday.is_empty() && r.monthday.is_empty() && r.weekday.is_empty() {
+        match r.freq {
+            .Yearly => {
+                if !r.week.is_empty() {
+                    r.weekday.push(WeekdayRule { nth: 0, day: weekday_of(day) })
+                } else {
+                    if r.month.is_empty() { r.month.push(d.month.to_i64()) }
+                    r.monthday.push(d.day.to_i64())
+                }
+            },
+            .Monthly => { r.monthday.push(d.day.to_i64()) },
+            .Weekly => { r.weekday.push(WeekdayRule { nth: 0, day: weekday_of(day) }) },
+            _ => {},
+        }
+    }
+    let above_hour = !(r.freq is .Hourly | .Minutely | .Secondly)
+    if r.hour.is_empty() && above_hour { r.hour.push(secs / 3600) }
+    if r.minute.is_empty() && !(r.freq is .Minutely | .Secondly) { r.minute.push(secs / 60 % 60) }
+    if r.second.is_empty() && !(r.freq is .Secondly) { r.second.push(secs % 60) }
+    r
+}
+
+/// The first `limit` local times of `rule` from `start` on that are in `from..to`, in order.
+/// `start` always counts as the first repeat. `.None` when finding them takes too much work.
+priv fn repeats(rule: Rule, start: i64, until: Option<i64>, from: i64, to: i64, limit: u64) -> Option<Vec<i64>> {
+    let r = filled(rule.clone(), start)
+    let last = if until is .Some(u) { std.num.min(u, to - 1) } else { to - 1 }
+    let out: Vec<i64> = []
+    let found: i64 = 1
+    if start >= from && start <= to - 1 { out.push(start) }
+    let first_day = std.i64.div_floor(start, DAY)
+    let d = std.time.civil_from_days(first_day)
+    let unit: i64 = match r.freq { .Hourly => 3600, .Minutely => 60, _ => 1 }
+    let base: i64 = match r.freq {
+        .Yearly => d.year.to_i64(),
+        .Monthly => d.year.to_i64() * 12 + d.month.to_i64() - 1,
+        .Weekly => first_day - std.i64.rem_floor(weekday_of(first_day) - r.week_start, 7),
+        .Daily => first_day,
+        _ => std.i64.div_floor(start, unit),
+    }
+    // Without a count nothing before `from` matters, so start near it.
+    let k: i64 = 0
+    if r.count.is_none() && from > start {
+        let longest: i64 = match r.freq { .Yearly => 366 * DAY, .Monthly => 31 * DAY, .Weekly => 7 * DAY, .Daily => DAY, _ => unit }
+        k = std.num.max(0, (from - start) / (longest * r.interval) - 1)
+    }
+    let steps: u64 = 0
+    let sub_hour = r.freq is .Hourly | .Minutely | .Secondly
+    let hours = r.hour.clone()
+    let minutes = r.minute.clone()
+    let seconds = r.second.clone()
+    loop {
+        let days: Vec<i64> = []
+        let at: i64 = 0
+        let period = base + k * r.interval
+        let opens: i64 = 0
+        match r.freq {
+            .Yearly => { opens = day_number(period, 1, 1) * DAY - 7 * DAY },
+            .Monthly => { opens = day_number(std.i64.div_floor(period, 12), std.i64.rem_floor(period, 12) + 1, 1) * DAY },
+            .Weekly => { opens = (base + k * r.interval * 7) * DAY },
+            .Daily => { opens = period * DAY },
+            _ => { opens = period * unit },
+        }
+        if opens > last { break }
+        steps += 1
+        if steps > MAX_STEPS { return .None }
+        match r.freq {
+            .Yearly => {
+                // Days of week 1 or 53 may lie in the year next to it.
+                let slack: i64 = if r.week.is_empty() { 0 } else { 6 }
+                for m in 1i64..13 {
+                    if !allows(r.month, m, 12) { continue }
+                    let begin = day_number(period, m, 1)
+                    let lo = if m == 1 { begin - slack } else { begin }
+                    let hi = begin + month_length(period, m) + (if m == 12 { slack } else { 0 })
+                    for day in lo..hi {
+                        steps += if slack > 0 { 1 } else { 0 }
+                        if slack > 0 && week_in(period, day, r.week_start).is_none() { continue }
+                        if day_matches(r, day) { days.push(day) }
+                    }
+                    steps += 4
+                }
+            },
+            .Monthly => {
+                let year = std.i64.div_floor(period, 12)
+                let month = std.i64.rem_floor(period, 12) + 1
+                let begin = day_number(year, month, 1)
+                if allows(r.month, month, 12) {
+                    for day in begin..begin + month_length(year, month) {
+                        if day_matches(r, day) { days.push(day) }
+                    }
+                }
+                steps += 4
+            },
+            .Weekly => {
+                let begin = base + k * r.interval * 7
+                for day in begin..begin + 7 {
+                    if day_matches(r, day) { days.push(day) }
+                }
+            },
+            .Daily => {
+                if day_matches(r, period) { days.push(period) }
+            },
+            _ => {
+                at = opens
+                let day = std.i64.div_floor(at, DAY)
+                if day_matches(r, day) { days.push(day) }
+            },
+        }
+        let times: Vec<i64> = []
+        let inside = std.i64.rem_floor(at, DAY)
+        if sub_hour { hours = [inside / 3600] }
+        if r.freq is .Minutely | .Secondly { minutes = [inside / 60 % 60] }
+        if r.freq is .Secondly { seconds = [inside % 60] }
+        for day in days {
+            for hour in hours {
+                if sub_hour && !allows(r.hour, hour, 0) { continue }
+                for minute in minutes {
+                    if r.freq is .Minutely | .Secondly && !allows(r.minute, minute, 0) { continue }
+                    for second in seconds {
+                        if r.freq is .Secondly && !allows(r.second, second, 0) { continue }
+                        times.push(day * DAY + hour * 3600 + minute * 60 + second)
+                    }
+                }
+            }
+        }
+        times.sort()
+        times.dedup()
+        let total = times.len().to_i64()
+        for i in 0..times.len() {
+            let t = times[i]
+            if !r.setpos.is_empty() && !allows(r.setpos, i.to_i64() + 1, total) { continue }
+            if t <= start { continue }
+            if t > last { return .Some(out) }
+            if r.count is .Some(n) {
+                if found >= n { return .Some(out) }
+            }
+            found += 1
+            if t >= from {
+                out.push(t)
+                if out.len() == limit { return .Some(out) }
+                steps += 1
+            }
+        }
+        k += 1
+    }
+    .Some(out)
+}
+
+/// Seconds in `+0130`.
+priv fn offset_of(text: str) -> i64 fails { std.Malformed } {
+    let v = text.trim()
+    if v.len() != 5 && v.len() != 7 || !std.text.is_ascii(v) { fail malformed() }
+    let hour = digits(v[1..3]) ?? 99
+    let minute = digits(v[3..5]) ?? 99
+    let second = if v.len() == 7 { digits(v[5..7]) ?? 99 } else { 0 }
+    if hour > 23 || minute > 59 || second > 59 { fail malformed() }
+    let total = hour * 3600 + minute * 60 + second
+    if v.starts_with("-") { 0 - total } else { total }
+}
+
+/// One `STANDARD` or `DAYLIGHT` part.
+priv struct Observance {
+    before: i64
+    after: i64
+    start: i64
+    dates: Vec<i64>
+    rule: Option<Rule>
+    until: Option<i64>
+}
+
+/// One change of the clock, at the local time shown before it.
+@derive(Copy)
+priv struct Shift {
+    local: i64
+    before: i64
+    after: i64
+}
+
+/// No parts means UTC. `shifts` is worked out for one stretch of time at a time.
+priv struct Zone {
+    id: str
+    parts: Vec<Observance>
+    shifts: Vec<Shift> = []
+    from: i64 = 0
+    to: i64 = 0
+}
+
+/// Reads a `VTIMEZONE`.
+priv fn zone_of(c: Component) -> Zone fails { std.Malformed } {
+    let parts: Vec<Observance> = []
+    for part in c.kids {
+        if part.kind != "STANDARD" && part.kind != "DAYLIGHT" { continue }
+        let .Some(start) = moment(part.get("DTSTART") ?? "") else { fail malformed() }
+        let o = Observance { before: offset_of(part.get("TZOFFSETFROM") ?? "")?, after: offset_of(part.get("TZOFFSETTO") ?? "")?, start, dates: [start], rule: .None, until: .None }
+        for f in part.fields {
+            if f.name == "RDATE" {
+                for v in f.value.split(",") {
+                    if moment(v) is .Some(t) { o.dates.push(t) }
+                }
+            }
+            if f.name == "RRULE" {
+                let rule = rule_of(f.value)?
+                if rule.until is .Some(u) {
+                    if moment(u) is .Some(t) { o.until = .Some(t + o.before) }
+                }
+                o.rule = .Some(rule)
+            }
+        }
+        parts.push(o)
+    }
+    Zone { id: c.get("TZID") ?? "", parts }
+}
+
+/// Makes `shifts` right for times around `at`.
+priv fn cover(mut z: Zone, at: i64) {
+    if z.parts.is_empty() || at >= z.from && at <= z.to { return }
+    let from = at - 30 * DAY
+    let to = at + 400 * DAY
+    let shifts: Vec<Shift> = []
+    for o in z.parts {
+        let onsets = o.dates.clone()
+        if o.rule is .Some(rule) {
+            // The last change before `from` counts too, also when the rule ended long ago.
+            let near = if o.until is .Some(u) { std.num.min(u, from) } else { from }
+            onsets.append_copy(repeats(rule, o.start, o.until, near - 800 * DAY, to + 2 * DAY, 1000) ?? [])
+        }
+        for local in onsets { shifts.push(Shift { local, before: o.before, after: o.after }) }
+    }
+    shifts.sort_by { a, b => (a.local - a.before).cmp(b.local - b.before) }
+    z.shifts = shifts
+    z.from = from + DAY
+    z.to = to - DAY
+}
+
+priv fn utc_in(mut z: Zone, local: i64) -> i64 {
+    cover(mut z, local)
+    if z.shifts.is_empty() { return local }
+    let offset = z.shifts[0].before
+    for s in z.shifts {
+        if s.local > local { break }
+        // A time the clock skips is read with the offset before the jump (§3.3.5).
+        offset = if local < s.local + s.after - s.before { s.before } else { s.after }
+    }
+    local - offset
+}
+
+priv fn local_in(mut z: Zone, utc: i64) -> i64 {
+    cover(mut z, utc)
+    if z.shifts.is_empty() { return utc }
+    let offset = z.shifts[0].before
+    for s in z.shifts {
+        if s.local - s.before > utc { break }
+        offset = s.after
+    }
+    utc + offset
+}

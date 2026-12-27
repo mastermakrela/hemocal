@@ -1,0 +1,65 @@
+namespace caldav
+
+test "fields survive folding, quotes and lower case" {
+    let root = parse_ics("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nuid:a\r\nSUMMARY;X=\"a:b;c\":Long\r\n er: title\r\nBEGIN:VALARM\r\nUID:alarm\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")?
+    assert root.kids.len() == 1
+    assert root.kids[0].kids[0].get("UID") == .Some("alarm")
+    assert root.kids[0].get("SUMMARY") == .Some("Longer: title")
+    assert identity(root) == .Some(Identity { kind: "VEVENT", uid: "a" })
+}
+
+test "files that aren't one calendar are refused" {
+    let event = "BEGIN:VEVENT\nUID:a\nEND:VEVENT\n"
+    for bad in ["", "hello", event.clone(), "BEGIN:VCALENDAR\n$event", "BEGIN:VCALENDAR\nBEGIN:VEVENT\nEND:VCALENDAR\nEND:VEVENT\n", "BEGIN:VCALENDAR\n${event}END:VCALENDAR\nX:1\n"] {
+        assert (try parse_ics(bad)).is_err()
+    }
+    let two = parse_ics("BEGIN:VCALENDAR\n${event}BEGIN:VEVENT\nUID:b\nEND:VEVENT\nEND:VCALENDAR\n")?
+    assert identity(two) == .None
+}
+
+test "an entry becomes a file that reads back" {
+    let e = Entry { uid: "x-1", title: "Müllabfuhr; Papier, ${"ä".replace("ä", "äöüäöüäöüäöüäöüäöüäöüäöüäöüäöüäöüäöü")}", start: 1_798_135_200, end: 1_798_138_800, notes: "a\nb" }
+    let ev = e.to_event()
+    assert ev.name == "x-1.ics"
+    for line in ev.ics.split("\r\n") { assert line.len() <= 75 }
+    let root = parse_ics(ev.ics)?
+    assert root.kids[0].get("DTSTART") == .Some("20261224T180000Z")
+    assert root.kids[0].get("DTEND") == .Some("20261224T190000Z")
+    assert root.kids[0].get("DESCRIPTION") == .Some("a\\nb")
+    assert (root.kids[0].get("SUMMARY") ?? "").starts_with("Müllabfuhr\\; Papier\\, äöü")
+    let day = Entry { uid: "d", title: "Day", start: -86_400, end: 0, all_day: true }.to_event()
+    assert day.ics.contains("DTSTART;VALUE=DATE:19691231\r\n")
+    assert day.ics.contains("DTEND;VALUE=DATE:19700101\r\n")
+}
+
+test "parameters are read and changed with their quoting" {
+    let f = field_of("ATTENDEE;CN=\"Doe; Jane\";partstat=NEEDS-ACTION:mailto:j@x.test")?
+    assert param(f, "CN") == .Some("Doe; Jane")
+    assert param(f, "PARTSTAT") == .Some("NEEDS-ACTION")
+    assert param(f, "ROLE") == .None
+    set_param(mut f, "PARTSTAT", .Some("ACCEPTED"))
+    assert f.params == ";CN=\"Doe; Jane\";PARTSTAT=ACCEPTED"
+    set_param(mut f, "CN", .None)
+    assert f.params == ";PARTSTAT=ACCEPTED"
+    assert params_of(field_of("SUMMARY:x")?).is_empty()
+}
+
+test "a parsed file is written back the same" {
+    let file = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:a\r\nSUMMARY;LANGUAGE=pl:Zażółć\r\nBEGIN:VALARM\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    assert parse_ics(file)?.to_ics() == file
+}
+
+test "an entry survives the trip through a file" {
+    let e = Entry { uid: "x,1", title: "Paper; \\n, glass", start: 1_798_135_200, end: 1_798_138_800, location: "Hall 1, left", notes: "a\nb" }
+    assert e.to_event().to_entry() == .Some(e)
+    let day = Entry { uid: "d", title: "Day", start: -86_400, end: 86_400, all_day: true }
+    assert day.to_event().to_entry() == .Some(day)
+}
+
+test "an event from a client becomes an entry in UTC" {
+    let zone = "BEGIN:VTIMEZONE\r\nTZID:Europe/Berlin\r\nBEGIN:STANDARD\r\nDTSTART:19701025T030000\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\nRRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU\r\nEND:STANDARD\r\nBEGIN:DAYLIGHT\r\nDTSTART:19700329T020000\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0200\r\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU\r\nEND:DAYLIGHT\r\nEND:VTIMEZONE\r\n"
+    let file = "BEGIN:VCALENDAR\r\n${zone}BEGIN:VEVENT\r\nUID:a\r\nSUMMARY:Moved once\r\nRECURRENCE-ID;TZID=Europe/Berlin:20261225T190000\r\nDTSTART;TZID=Europe/Berlin:20261225T200000\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:a\r\nSUMMARY:Dinner\r\nDTSTART;TZID=Europe/Berlin:20261224T190000\r\nDURATION:PT1H\r\nRRULE:FREQ=DAILY\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    assert Event { name: "a.ics", ics: file }.to_entry() == .Some(Entry { uid: "a", title: "Dinner", start: 1_798_135_200, end: 1_798_138_800 })
+    let todo = "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:a\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
+    assert Event { name: "a.ics", ics: todo }.to_entry() == .None
+}

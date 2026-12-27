@@ -1,0 +1,454 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<meta name="color-scheme" content="light dark">
+<title>Calendar</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='2' y='4' width='28' height='25' rx='3' fill='%23fff' stroke='%2386929a' stroke-width='2'/%3E%3Crect x='11' y='12' width='11' height='10' rx='1.5' fill='none' stroke='%23c8202b' stroke-width='3'/%3E%3C/svg%3E">
+<style nonce="NONCE">
+  :root {
+    color-scheme: light dark;
+    --board: light-dark(#dce2e5, #12171a);
+    --sheet: light-dark(#ffffff, #1d2429);
+    --ink: light-dark(#1a2126, #e9eef1);
+    --soft: light-dark(#55626a, #9dabb4);
+    --line: light-dark(#d3dade, #323c43);
+    --red: light-dark(#c8202b, #ff6b6f);
+    font: 500 1rem/1.4 "Avenir Next", Avenir, system-ui, sans-serif;
+    font-variant-numeric: tabular-nums;
+    background: var(--board);
+    color: var(--ink);
+  }
+  * { box-sizing: border-box; margin: 0; }
+  ol, ul { list-style: none; padding: 0; }
+  body {
+    display: grid;
+    grid-template: "head head" auto "month side" 1fr / minmax(0, 1fr) 17rem;
+    gap: 1.75rem 2rem;
+    max-width: 96rem;
+    min-height: 100dvh;
+    margin: auto;
+    padding: 2.25rem 2.5rem;
+  }
+  a, button { color: inherit; }
+  :focus-visible { outline: 3px solid var(--red); outline-offset: 2px; }
+
+  header { grid-area: head; display: flex; gap: 2rem; justify-content: space-between; align-items: start; }
+  /* Room for a second line, so that a long change doesn't push the month down. */
+  header > div { min-height: clamp(5rem, 3.9rem + 3.4vw, 6.6rem); }
+  h1 { max-width: 34em; font-size: clamp(1.4rem, 1rem + 1.4vw, 2.1rem); line-height: 1.2; font-weight: 600; letter-spacing: -0.015em; text-wrap: balance; overflow-wrap: anywhere; }
+  #state { margin-top: 0.35rem; color: var(--soft); }
+  #state.lost { color: var(--red); }
+  header a, button { flex: none; padding: 0.5rem 0.9rem; border: 1px solid var(--line); border-radius: 6px; background: var(--sheet); font: inherit; text-decoration: none; cursor: pointer; }
+  header a:hover, button:hover { border-color: var(--soft); }
+
+  main { grid-area: month; align-self: start; padding: 1.25rem 1.25rem 1.25rem 2.75rem; border-radius: 4px; background: var(--sheet); }
+  nav { display: flex; gap: 0.5rem; align-items: center; margin-bottom: 1rem; }
+  h2 { font-size: 1.25rem; font-weight: 600; }
+  nav h2 { flex: 1; }
+  .days, .names { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); }
+  .days > li { padding-inline: 0.4rem; }
+  .names { padding-bottom: 0.4rem; color: var(--soft); }
+  .names > * { padding-left: 0.85rem; }
+  .names > :last-child, .days > .sunday h3 { color: var(--red); }
+  .days > li { position: relative; min-height: 7rem; padding-block: 0.4rem 0.6rem; border-top: 1px solid var(--line); }
+  .days > .other h3 { opacity: 0.55; font-weight: 500; }
+  .days > [data-week]::before { content: attr(data-week); position: absolute; left: -1.75rem; top: 0.55rem; color: var(--soft); font-size: 0.8rem; }
+  h3 { width: fit-content; margin-bottom: 0.3rem; padding: 0 0.3rem; border: 2.5px solid transparent; border-radius: 4px; font-size: 1.05rem; font-weight: 600; line-height: 1.45; }
+  h3 .long { display: none; }
+  /* The red window that is pushed along an office wall calendar. */
+  .today h3 { border-color: var(--red); }
+
+  .event { margin-top: 3px; scroll-margin: 4rem; padding: 0.15rem 0.4rem; border-radius: 4px; background: color-mix(in oklab, var(--color) 24%, var(--sheet)); font-size: 0.875rem; line-height: 1.35; overflow-wrap: anywhere; }
+  .event time { margin-right: 0.25rem; font-weight: 700; }
+  .cancelled { text-decoration: line-through; }
+
+  aside { grid-area: side; display: grid; gap: 2rem; align-content: start; padding-top: 1.25rem; }
+  aside ul { display: grid; gap: 0.6rem; margin-top: 0.75rem; }
+  aside li { position: relative; padding-left: 1.9rem; overflow-wrap: anywhere; }
+  aside li::before { content: ""; position: absolute; left: 0; top: 0.1rem; width: 1.2rem; height: 1.2rem; border: 2px solid var(--color); border-radius: 50%; }
+  .done::before { background: radial-gradient(circle, var(--color) 48%, transparent 52%); }
+  .done span { color: var(--soft); text-decoration: line-through; }
+  aside time, aside p { display: block; color: var(--soft); }
+  #calendars li::before { width: 1.2rem; border: 0; border-radius: 4px; background: var(--color); }
+  [hidden] { display: none; }
+
+  .fresh { animation: fresh 4s ease-out; border-radius: 4px; }
+  @keyframes fresh { 0%, 60% { box-shadow: 0 0 0 2.5px var(--red); } }
+  ::view-transition-group(*) { animation-duration: 0.55s; animation-timing-function: cubic-bezier(0.2, 0.8, 0.2, 1); }
+
+  @media (max-width: 60rem) {
+    body { grid-template: "head" auto "month" auto "side" 1fr / minmax(0, 1fr); gap: 1.25rem; padding: 1.25rem 1rem 2rem; }
+    header { display: grid; gap: 0.9rem; justify-items: start; }
+    main { padding: 1rem; }
+    aside { padding: 0 1rem; }
+  }
+  /* Seven columns don't fit a phone: the same days become a list of those with something in them. */
+  @media (max-width: 44rem) {
+    .names, .days > [data-week]::before, .days > .other, .days > li:not(.today, :has(.event)) { display: none; }
+    .days { grid-template-columns: minmax(0, 1fr); }
+    .days > li { min-height: 0; padding: 0.6rem 0 0.8rem; }
+    h3 { margin-left: -0.3rem; }
+    h3 .long { display: inline; }
+    .event { padding: 0.35rem 0.6rem; font-size: 1rem; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    ::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) { animation: none !important; }
+  }
+</style>
+
+<header>
+  <div>
+    <h1 aria-live="polite">Change something in Calendar and it shows up here.</h1>
+    <p id="state">Loading</p>
+  </div>
+  <a href="/iphone.mobileconfig">Add to iPhone</a>
+</header>
+<main>
+  <nav>
+    <h2 id="month"></h2>
+    <button id="now">Today</button>
+    <button id="back" aria-label="Previous month">‹</button>
+    <button id="next" aria-label="Next month">›</button>
+  </nav>
+  <div class="names" aria-hidden="true"></div>
+  <ol class="days"></ol>
+</main>
+<aside>
+  <section>
+    <h2>Reminders</h2>
+    <ul id="reminders"></ul>
+    <p id="none" hidden>No reminders yet.</p>
+  </section>
+  <section id="legend" hidden>
+    <h2>Calendars</h2>
+    <ul id="calendars"></ul>
+  </section>
+</aside>
+
+<script type="module" nonce="NONCE">
+// This page is a CalDAV client like Apple Calendar: it asks the server the same questions, so whatever
+// it shows went through the same code. The browser adds the password it asked for to every request.
+const DAV = "DAV:", CAL = "urn:ietf:params:xml:ns:caldav", ICAL = "http://apple.com/ns/ical/";
+const NAMESPACES = `xmlns:D="${DAV}" xmlns:C="${CAL}" xmlns:A="${ICAL}"`;
+const $ = (id) => document.getElementById(id);
+const say = (options) => new Intl.DateTimeFormat("en-GB", options);
+const clock = say({ hour: "2-digit", minute: "2-digit" });
+const DAY = 86_400_000;
+
+// ---- Asking the server
+
+async function dav(method, path, depth, body) {
+  // The origin, because fetch refuses paths on a page opened as https://user:password@…
+  const response = await fetch(location.origin + path, { method, headers: { Depth: depth, "Content-Type": "application/xml; charset=utf-8" }, body });
+  if (response.status !== 207) throw Object.assign(new Error(`${method} ${path}: ${response.status}`), { status: response.status });
+  return new DOMParser().parseFromString(await response.text(), "application/xml");
+}
+const all = (node, space, name) => [...node.getElementsByTagNameNS(space, name)];
+const text = (node, space, name) => all(node, space, name)[0]?.textContent.trim() ?? "";
+
+async function readCalendars() {
+  const list = await dav("PROPFIND", home, "1", `<D:propfind ${NAMESPACES}><D:prop><D:resourcetype/><D:displayname/><A:calendar-color/><D:sync-token/></D:prop></D:propfind>`);
+  return all(list, DAV, "response").filter((r) => all(r, CAL, "calendar").length).map((r) => {
+    const color = text(r, ICAL, "calendar-color");
+    return {
+      href: text(r, DAV, "href"),
+      name: text(r, DAV, "displayname"),
+      color: /^#[0-9a-f]{6}/i.test(color) ? color.slice(0, 7) : "#2f7fd6",
+      token: text(r, DAV, "sync-token"),
+    };
+  });
+}
+
+/** What changed in a calendar since `token`; everything in it without one. */
+async function readChanges(calendar, token) {
+  const answer = await dav("REPORT", calendar.href, "1", `<D:sync-collection ${NAMESPACES}><D:sync-token>${token}</D:sync-token><D:sync-level>1</D:sync-level><D:prop><C:calendar-data/></D:prop></D:sync-collection>`);
+  const changed = [], gone = [];
+  for (const r of all(answer, DAV, "response")) {
+    const href = text(r, DAV, "href");
+    const entry = entries(text(r, CAL, "calendar-data"))[0];
+    if (entry) changed.push({ ...entry, href, calendar: calendar.href });
+    else gone.push(href);
+  }
+  return { changed, gone };
+}
+
+/** Every time an event takes place between two dates. The server works out the repeats. */
+async function readMonth(from, to) {
+  const stamp = (ms) => new Date(ms).toISOString().replace(/[-:]|\.\d+/g, "");
+  // A day more on both ends: the server takes all-day events to be in UTC.
+  const range = `start="${stamp(+from - DAY)}" end="${stamp(+to + DAY)}"`;
+  const answer = await dav("REPORT", home, "1", `<C:calendar-query ${NAMESPACES}><D:prop><C:calendar-data><C:expand ${range}/></C:calendar-data></D:prop><C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="VEVENT"><C:time-range ${range}/></C:comp-filter></C:comp-filter></C:filter></C:calendar-query>`);
+  return all(answer, DAV, "response").flatMap((r) => {
+    const href = text(r, DAV, "href");
+    return entries(text(r, CAL, "calendar-data")).map((e) => ({ ...e, calendar: href.slice(0, href.lastIndexOf("/") + 1) }));
+  });
+}
+
+// ---- Reading iCalendar
+
+function entries(ics) {
+  const out = [], open = [];
+  let fields;
+  for (const line of ics.replace(/\r?\n[ \t]/g, "").split(/\r?\n/)) {
+    const [, name, params, value] = line.match(/^([^:;]+)((?:;[^=]+=(?:"[^"]*"|[^":;]*))*):(.*)$/) ?? [];
+    if (name === "BEGIN") {
+      open.push(value);
+      if (open.length === 2) fields = {};
+    } else if (name === "END") {
+      if (open.length === 2 && /^V(EVENT|TODO)$/.test(value)) out.push(entry(value, fields));
+      open.pop();
+    } else if (open.length === 2 && name) fields[name.toUpperCase()] ??= { params, value };
+  }
+  return out;
+}
+
+function entry(kind, f) {
+  const plain = (field) => (field?.value ?? "").replace(/\\(.)/g, (_, c) => (/n/i.test(c) ? " " : c)).trim();
+  const start = when(f.DTSTART) ?? when(f.DUE);
+  return {
+    uid: plain(f.UID),
+    todo: kind === "VTODO",
+    title: plain(f.SUMMARY) || "Untitled",
+    start: kind === "VTODO" ? when(f.DUE) ?? start : start,
+    end: when(f.DTEND) ?? start,
+    repeats: Boolean(f.RRULE || f.RDATE),
+    done: f.STATUS?.value === "COMPLETED",
+    cancelled: f.STATUS?.value === "CANCELLED",
+  };
+}
+
+/** A date stays that date wherever the reader is; a time becomes the reader's. */
+function when(field) {
+  const [, y, m, d, time, h, min, s, utc] = field?.value.match(/^(\d{4})(\d\d)(\d\d)(T(\d\d)(\d\d)(\d\d)(Z?))?/) ?? [];
+  if (!y) return;
+  if (!time) return { at: new Date(y, m - 1, d), day: true };
+  const wall = Date.UTC(y, m - 1, d, h, min, s);
+  if (utc) return { at: new Date(wall) };
+  const timeZone = field.params.match(/;TZID="?([^";]+)/i)?.[1];
+  try {
+    if (timeZone) return { at: new Date(2 * wall - Date.parse(new Date(wall).toLocaleString("sv", { timeZone }).replace(" ", "T") + "Z")) };
+  } catch {} // A zone only the file knows.
+  return { at: new Date(y, m - 1, d, h, min, s) };
+}
+
+// ---- Putting a change into words
+
+function date(time) {
+  const year = time.at.getFullYear() === new Date().getFullYear() ? undefined : "numeric";
+  return say({ weekday: "long", day: "numeric", month: "long", year }).format(time.at).replace(",", "") + (time.day ? "" : ` at ${clock.format(time.at)}`);
+}
+const sameTime = (a, b) => +(a?.at ?? 0) === +(b?.at ?? 0) && a?.day === b?.day;
+
+function sentence(old, now) {
+  if (!now) return `Deleted “${old.title}”.`;
+  if (!old) return `Added “${now.title}”${now.start ? `, ${date(now.start)}` : ""}.`;
+  if (now.done !== old.done) return now.done ? `Completed “${now.title}”.` : `“${now.title}” is open again.`;
+  if (now.title !== old.title) return `Renamed “${old.title}” to “${now.title}”.`;
+  if (now.calendar !== old.calendar) return `Moved “${now.title}” to the calendar “${calendars.find((c) => c.href === now.calendar)?.name}”.`;
+  if (!sameTime(now.start, old.start)) return now.start ? `Moved “${now.title}” to ${date(now.start)}.` : `“${now.title}” has no date any more.`;
+  if (!sameTime(now.end, old.end) && !now.todo) return `“${now.title}” now ends ${date(now.end)}.`;
+  return `Changed “${now.title}”.`;
+}
+
+// ---- Drawing
+
+function make(tag, className, ...children) {
+  const node = document.createElement(tag);
+  node.className = className;
+  node.append(...children);
+  return node;
+}
+
+/** The Monday on or before the first of the month, and the Monday after its last day. */
+function weeks() {
+  const y = month.getFullYear(), m = month.getMonth();
+  const lead = (month.getDay() + 6) % 7;
+  const length = new Date(y, m + 1, 0).getDate();
+  return [new Date(y, m, 1 - lead), new Date(y, m, 1 - lead + Math.ceil((lead + length) / 7) * 7)];
+}
+
+function weekNumber(monday) {
+  const thursday = new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + 3);
+  return 1 + Math.floor((Date.UTC(thursday.getFullYear(), thursday.getMonth(), thursday.getDate()) - Date.UTC(thursday.getFullYear(), 0, 1)) / DAY / 7);
+}
+
+function item(tag, e, className, ...children) {
+  const node = make(tag, className, ...children);
+  node.dataset.uid = e.uid;
+  node.style.setProperty("--color", calendars.find((c) => c.href === e.calendar)?.color ?? "#888888");
+  return node;
+}
+
+function draw() {
+  $("month").textContent = say({ month: "long", year: "numeric" }).format(month);
+  const [from, to] = weeks();
+  const days = [];
+  for (let day = from; day < to; ) {
+    const next = new Date(day.getFullYear(), day.getMonth(), day.getDate() + 1);
+    const here = shown.filter((e) => e.start && e.start.at < next && (e.end.at > day || e.start.at >= day))
+      .sort((a, b) => Boolean(b.start.day) - Boolean(a.start.day) || a.start.at - b.start.at);
+    const list = make("ul", "", ...here.map((e) => {
+      const starts = !e.start.day && e.start.at >= day;
+      return item("li", e, e.cancelled ? "event cancelled" : "event", ...(starts ? [make("time", "", clock.format(e.start.at)), " "] : []), e.title);
+    }));
+    const long = (options) => make("span", "long", say(options).format(day));
+    const heading = make("h3", "", long({ weekday: "long" }), " ", String(day.getDate()), " ", long({ month: "long" }));
+    const cell = make("li", "", heading, ...(here.length ? [list] : []));
+    cell.classList.toggle("other", day.getMonth() !== month.getMonth());
+    cell.classList.toggle("sunday", day.getDay() === 0);
+    if (day.toDateString() === today) {
+      cell.classList.add("today");
+      cell.setAttribute("aria-current", "date");
+    }
+    if (day.getDay() === 1) cell.dataset.week = weekNumber(day);
+    days.push(cell);
+    day = next;
+  }
+  document.querySelector(".days").replaceChildren(...days);
+
+  const todos = [...known.values()].filter((e) => e.todo)
+    .sort((a, b) => a.done - b.done || (a.start?.at ?? Infinity) - (b.start?.at ?? Infinity));
+  $("reminders").replaceChildren(...todos.map((e) =>
+    item("li", e, e.done ? "done" : "", make("span", "", e.title), ...(e.start && !e.done ? [make("time", "", date(e.start))] : []))));
+  $("none").hidden = todos.length > 0;
+  $("legend").hidden = calendars.length < 3;
+  $("calendars").replaceChildren(...calendars.map((c) => item("li", { calendar: c.href }, "", c.name)));
+}
+
+/** Draws again and lets the entries in `uids` travel from where they were to where they are now. */
+async function drawChange(uids) {
+  const touched = () => [...document.querySelectorAll("[data-uid]")].filter((node) => uids.includes(node.dataset.uid));
+  const name = () => {
+    const seen = {};
+    for (const node of touched()) {
+      const uid = node.dataset.uid;
+      seen[uid] = (seen[uid] ?? 0) + 1;
+      if (node.checkVisibility()) node.style.viewTransitionName = `entry-${uids.indexOf(uid)}-${seen[uid]}`;
+    }
+  };
+  name();
+  const change = () => {
+    draw();
+    name();
+    touched().find((node) => node.checkVisibility())?.scrollIntoView({ block: "nearest" });
+  };
+  if (document.startViewTransition) await document.startViewTransition(change).finished;
+  else change();
+  for (const node of touched()) {
+    node.style.viewTransitionName = "";
+    node.classList.add("fresh");
+  }
+}
+
+// ---- Keeping up
+
+let home, month, today;
+let calendars = [], shown = [];
+/** Every event and reminder by address, to tell what a change changed. */
+// shortcut: this downloads all calendars once per visit, ask only for the shown month if they grow past a few MB
+let known = new Map();
+
+async function refresh() {
+  const first = !home;
+  if (first) {
+    const root = await dav("PROPFIND", "/", "0", `<D:propfind ${NAMESPACES}><D:prop><D:current-user-principal/></D:prop></D:propfind>`);
+    home = text(all(root, DAV, "current-user-principal")[0], DAV, "href");
+  }
+  const day = new Date().toDateString();
+  const newDay = day !== today;
+  const latest = await readCalendars();
+  if (!newDay && JSON.stringify(latest) === JSON.stringify(calendars)) return;
+
+  const before = known, after = new Map(known), was = calendars;
+  for (const c of latest) {
+    const token = was.find((o) => o.href === c.href)?.token;
+    if (token === c.token) continue;
+    const { changed, gone } = await readChanges(c, token ?? "").catch((error) => {
+      if (error.status !== 403) throw error;
+      // The server no longer knows how old our copy is.
+      for (const [href, e] of after) if (e.calendar === c.href) after.delete(href);
+      return readChanges(c, "");
+    });
+    for (const href of gone) after.delete(href);
+    for (const e of changed) after.set(e.href, e);
+  }
+  for (const [href, e] of after) if (!latest.some((c) => c.href === e.calendar)) after.delete(href);
+
+  // By UID, because an event that moves to another calendar gets a new address.
+  const byUid = (map) => new Map([...map.values()].map((e) => [e.uid, e]));
+  const old = byUid(before), now = byUid(after);
+  const uids = [...new Set([...old.keys(), ...now.keys()])].filter((uid) => old.get(uid) !== now.get(uid));
+  const last = now.get(uids.at(-1));
+  let target = month;
+  if (!first && last && !last.todo && !last.repeats && last.start) target = new Date(last.start.at.getFullYear(), last.start.at.getMonth(), 1);
+  const visible = await readShown(target);
+
+  // Nothing above changed what the page knows, so a request that failed is simply made again.
+  calendars = latest;
+  known = after;
+  today = day;
+  month = target;
+  shown = visible;
+  if (first) return draw();
+
+  const lines = uids.map((uid) => sentence(old.get(uid), now.get(uid)));
+  for (const c of latest) {
+    const o = was.find((o) => o.href === c.href);
+    if (!o) lines.push(`Added the calendar “${c.name}”.`);
+    else if (o.name !== c.name) lines.push(`Renamed the calendar “${o.name}” to “${c.name}”.`);
+    else if (o.color !== c.color) lines.push(`Changed the colour of “${c.name}”.`);
+  }
+  for (const o of was) if (!latest.some((c) => c.href === o.href)) lines.push(`Deleted the calendar “${o.name}”.`);
+  if (lines.length) {
+    document.querySelector("h1").textContent = lines.at(-1) + (lines.length > 1 ? ` And ${lines.length - 1} more.` : "");
+    changedAt = say({ timeStyle: "medium" }).format(new Date());
+  }
+  await drawChange(uids);
+}
+let changedAt;
+
+const readShown = (m) => {
+  const old = month;
+  month = m;
+  const [from, to] = weeks();
+  month = old;
+  return readMonth(from, to);
+};
+
+async function turnTo(m) {
+  const target = new Date(m.getFullYear(), m.getMonth(), 1);
+  shown = await readShown(target);
+  month = target;
+  draw();
+}
+
+function report(error) {
+  if (error) console.error(error);
+  $("state").className = error ? "lost" : "";
+  $("state").textContent = error ? "Can’t reach the server. Trying again." : changedAt ? `Changed at ${changedAt}` : "Up to date";
+}
+
+// One thing at a time: a click waits for the refresh that is under way.
+let queue = Promise.resolve();
+const enqueue = (work) => (queue = queue.then(work).then(() => report(), report));
+
+let timer;
+// shortcut: asks every 2 seconds while the page is visible, use a WebSocket if many people leave it open
+async function watch() {
+  clearTimeout(timer);
+  if (document.hidden) return;
+  await enqueue(refresh);
+  clearTimeout(timer);
+  timer = setTimeout(watch, 2000);
+}
+
+$("back").onclick = () => enqueue(() => turnTo(new Date(month.getFullYear(), month.getMonth() - 1, 1)));
+$("next").onclick = () => enqueue(() => turnTo(new Date(month.getFullYear(), month.getMonth() + 1, 1)));
+$("now").onclick = () => enqueue(() => turnTo(new Date()));
+document.addEventListener("visibilitychange", watch);
+for (let i = 0; i < 7; i++) document.querySelector(".names").append(make("span", "", say({ weekday: "short" }).format(new Date(2024, 0, 1 + i))));
+month = new Date(new Date().getFullYear(), new Date().getMonth(), 1);
+watch();
+</script>
+</html>

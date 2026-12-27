@@ -1,0 +1,15 @@
+{
+  "name": "hemocal-server",
+  "main": "index.js",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "build": {
+    "command": "cd .. && blood build worker --target wasm32-unknown-unknown --emit cdylib -o worker/caldav.wasm",
+    "watch_dir": ["../caldav", "worker.blood"]
+  },
+  "vars": { "JURISDICTION": "eu" },
+  "durable_objects": { "bindings": [{ "name": "CALENDARS", "class_name": "CalendarStore" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["CalendarStore"] }],
+  "observability": { "enabled": true }
+}

@@ -1,0 +1,137 @@
+namespace caldav
+
+/// Warsaw's rules as macOS writes them.
+priv const WARSAW: str = "BEGIN:VTIMEZONE\nTZID:Europe/Warsaw\nBEGIN:DAYLIGHT\nTZOFFSETFROM:+0100\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU\nDTSTART:19880327T020000\nTZOFFSETTO:+0200\nEND:DAYLIGHT\nBEGIN:STANDARD\nTZOFFSETFROM:+0200\nDTSTART:19961027T030000\nRRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU\nTZOFFSETTO:+0100\nEND:STANDARD\nEND:VTIMEZONE\n"
+
+/// A file with Warsaw's zone and `parts`, each the lines of one component.
+priv fn file_with(kind: str, parts: Vec<str>) -> Component fails { std.Malformed } {
+    let out = "BEGIN:VCALENDAR\n$WARSAW"
+    for p in parts { out.push("BEGIN:$kind\nUID:1\n$p\nEND:$kind\n") }
+    parse_ics("${out}END:VCALENDAR\n")?
+}
+
+priv fn starts(parts: Vec<str>, from: str, to: str) -> str fails { std.Malformed } {
+    let root = file_with("VEVENT", parts)?
+    let z = zones_of(root, "")
+    let out: Vec<str> = []
+    for x in instances(root, mut z, moment(from) ?? 0, moment(to) ?? 0) ?? [] { out.push(stamp(x.start, false)) }
+    std.text.join(out, " ")
+}
+
+priv fn within(kind: str, lines: str, from: str, to: str) -> bool fails { std.Malformed } {
+    let root = file_with(kind, [lines.clone()])?
+    let z = zones_of(root, "")
+    let r = Range { from: moment(from) ?? EARLIEST, to: moment(to) ?? LATEST, endless: to.is_empty() }
+    hits(root, mut z, r)[1]
+}
+
+test "repeats keep their local time across a clock change" {
+    let weekly = "DTSTART;TZID=Europe/Warsaw:20261018T100000\nDTEND;TZID=Europe/Warsaw:20261018T110000\nRRULE:FREQ=WEEKLY;COUNT=3"
+    assert starts([weekly], "20260101", "20270101")? == "20261018T080000Z 20261025T090000Z 20261101T090000Z"
+    // 02:30 doesn't exist on 28 March 2027 and happens twice on 25 October 2026.
+    assert starts(["DTSTART;TZID=Europe/Warsaw:20270328T023000"], "20260101", "20280101")? == "20270328T013000Z"
+    assert starts(["DTSTART;TZID=Europe/Warsaw:20261025T023000"], "20260101", "20280101")? == "20261025T003000Z"
+    let z = zones_of(file_with("VEVENT", [])?, "")
+    assert to_local(mut z, 2, 1_785_000_000) - 1_785_000_000 == 7200
+    assert to_local(mut z, 2, 1_800_000_000) - 1_800_000_000 == 3600
+    assert to_local(mut z, 2, 0) == 3600
+}
+
+test "exceptions, extra dates and moved occurrences" {
+    let daily = "DTSTART:20270101T100000Z\nDURATION:PT1H\nRRULE:FREQ=DAILY;UNTIL=20270105T100000Z\nEXDATE:20270102T100000Z\nEXDATE;VALUE=DATE:20270104\nRDATE:20270201T100000Z\nRDATE;VALUE=PERIOD:20270202T100000Z/PT3H"
+    let moved = "RECURRENCE-ID:20270103T100000Z\nDTSTART:20270103T180000Z\nDURATION:PT1H"
+    assert starts([daily.clone(), moved.clone()], "20260101", "20280101")? == "20270101T100000Z 20270103T180000Z 20270105T100000Z 20270201T100000Z 20270202T100000Z"
+    assert starts([daily], "20270202T123000Z", "20270202T124000Z")? == "20270202T100000Z"
+    let later = "RECURRENCE-ID;RANGE=THISANDFUTURE:20270104T100000Z\nDTSTART:20270104T120000Z\nDURATION:PT2H"
+    assert starts(["DTSTART:20270101T100000Z\nRRULE:FREQ=DAILY;COUNT=5", later], "20260101", "20280101")? == "20270101T100000Z 20270102T100000Z 20270103T100000Z 20270104T120000Z 20270105T120000Z"
+    assert starts([moved], "20260101", "20280101")? == "20270103T180000Z"
+}
+
+test "a rule from hell gives up instead of running forever" {
+    let root = file_with("VEVENT", ["DTSTART:19700101T000000Z\nRRULE:FREQ=SECONDLY;COUNT=999999999"])?
+    let z = zones_of(root, "")
+    assert instances(root, mut z, 0, LATEST).is_none()
+    assert within("VEVENT", "DTSTART:19700101T000000Z\nRRULE:FREQ=SECONDLY;COUNT=999999999", "20260101T000000Z", "20270101T000000Z")?
+    assert within("VEVENT", "DTSTART:20260101T000000Z\nRRULE:FREQ=HOURLY", "20270101T000000Z", "")?
+    assert within("VEVENT", "DTSTART:20240229T000000Z\nRRULE:FREQ=YEARLY", "20260101T000000Z", "")?
+    assert !within("VEVENT", "DTSTART:20260101T000000Z\nRRULE:FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=30", "20270101T000000Z", "")?
+    assert !within("VEVENT", "DTSTART:20260101T000000Z\nRRULE:FREQ=YEARLY;INTERVAL=99999;WKST=SU", "20270101T000000Z", "")?
+    assert within("VEVENT", "DTSTART:99991231T235959Z\nDURATION:P36000D\nRRULE:FREQ=DAILY", "99990101T000000Z", "")?
+}
+
+test "events match the ranges they touch" {
+    let hour = "DTSTART:20261224T180000Z\nDTEND:20261224T190000Z"
+    assert within("VEVENT", hour, "20261224T183000Z", "20261224T184000Z")?
+    assert !within("VEVENT", hour, "20261224T190000Z", "20261225T000000Z")?
+    assert !within("VEVENT", hour, "20261224T000000Z", "20261224T180000Z")?
+    assert within("VEVENT", "DTSTART;VALUE=DATE:20261224", "20261224T120000Z", "20261224T130000Z")?
+    assert within("VEVENT", "DTSTART:20261224T180000Z", "20261224T180000Z", "20261224T190000Z")?
+    assert !within("VEVENT", "DTSTART:20261224T180000Z", "20261224T180001Z", "20261224T190000Z")?
+    let weekly = "$hour\nRRULE:FREQ=WEEKLY"
+    assert within("VEVENT", weekly, "20261231T183000Z", "20261231T184000Z")?
+    assert !within("VEVENT", weekly, "20261230T183000Z", "20261230T184000Z")?
+    assert within("VEVENT", weekly, "20990101T000000Z", "")?
+    assert !within("VEVENT", "$hour\nRRULE:FREQ=WEEKLY;COUNT=2", "20990101T000000Z", "")?
+    for lines in ["DTSTART:soon", "DTSTART:2026122é", "$hour\nRRULE:FREQ=SOMETIMES"] {
+        assert within("VEVENT", lines, "20300101T000000Z", "20300102T000000Z")?
+    }
+}
+
+test "tasks and notes follow their own rules" {
+    let from = "20270101T000000Z"
+    let to = "20270102T000000Z"
+    assert within("VTODO", "SUMMARY:Some day", from, to)?
+    assert within("VTODO", "DUE:20270102T000000Z", from, to)?
+    assert !within("VTODO", "DUE:20270101T000000Z", from, to)?
+    assert within("VTODO", "DTSTART:20261201T000000Z\nDUE:20270115T000000Z", from, to)?
+    assert !within("VTODO", "COMPLETED:20261201T000000Z\nCREATED:20261101T000000Z", from, to)?
+    assert within("VTODO", "COMPLETED:20270215T000000Z\nCREATED:20261101T000000Z", from, to)?
+    assert !within("VTODO", "CREATED:20270103T000000Z", from, to)?
+    assert !within("VJOURNAL", "SUMMARY:x", from, to)?
+    assert within("VJOURNAL", "DTSTART;VALUE=DATE:20270101", "20270101T200000Z", to)?
+}
+
+priv fn rings_in(from: str, to: str) -> bool fails { std.Malformed } {
+    let root = file_with("VEVENT", ["DTSTART:20270101T100000Z\nDURATION:PT1H\nRRULE:FREQ=DAILY\nBEGIN:VALARM\nTRIGGER:-PT15M\nREPEAT:1\nDURATION:PT5M\nEND:VALARM"])?
+    let z = zones_of(root, "")
+    alarm_hits(root, mut z, 1, root.kids[1].kids[0], Range { from: moment(from) ?? 0, to: moment(to) ?? 0 })
+}
+
+test "alarms ring relative to each occurrence" {
+    assert rings_in("20270105T094400Z", "20270105T094600Z")?
+    assert rings_in("20270105T095000Z", "20270105T095100Z")?
+    assert !rings_in("20270105T095100Z", "20270106T094500Z")?
+}
+
+test "busy times are joined, and declined or free events left out" {
+    let root = file_with("VEVENT", ["DTSTART:20270101T100000Z\nDURATION:PT1H\nRRULE:FREQ=HOURLY;COUNT=3"])?
+    let z = zones_of(root, "")
+    let r = Range { from: moment("20270101T103000Z") ?? 0, to: moment("20270101T180000Z") ?? 0 }
+    let busy = busy_of(root, mut z, r, []) ?? []
+    assert free_busy(r, 0, busy, []).to_ics().contains("FREEBUSY;FBTYPE=BUSY:20270101T103000Z/20270101T130000Z\r\n")
+    let me = "ATTENDEE;PARTSTAT=DECLINED:MAILTO:Me@x.test"
+    for line in ["TRANSP:TRANSPARENT", "STATUS:CANCELLED", me] {
+        let free = file_with("VEVENT", ["DTSTART:20270101T100000Z\nDURATION:PT1H\n$line"])?
+        assert (busy_of(free, mut z, r, ["me@x.test"]) ?? []).is_empty()
+    }
+    let listed = file_with("VFREEBUSY", ["FREEBUSY;FBTYPE=BUSY-TENTATIVE:20270101T170000Z/PT5H,20260101T170000Z/PT5H"])?
+    assert busy_of(listed, mut z, r, []) == .Some([Busy { from: 1_798_822_800, to: 1_798_826_400, kind: 2 }])
+}
+
+test "expanding spells out each occurrence, limiting drops the others" {
+    let master = "DTSTART;TZID=Europe/Warsaw:20270101T100000\nDTEND;TZID=Europe/Warsaw:20270101T110000\nRRULE:FREQ=DAILY\nSUMMARY:Coffee"
+    let moved = "RECURRENCE-ID;TZID=Europe/Warsaw:20270103T100000\nDTSTART;TZID=Europe/Warsaw:20270103T120000\nDTEND;TZID=Europe/Warsaw:20270103T130000\nSUMMARY:Late"
+    let root = file_with("VEVENT", [master, moved])?
+    let z = zones_of(root, "")
+    let r = Range { from: moment("20270102T000000Z") ?? 0, to: moment("20270104T000000Z") ?? 0 }
+    let all = expanded(root, mut z, r) ?? root
+    let text = all.to_ics()
+    assert all.kids.len() == 2
+    assert text.contains("DTSTART:20270102T090000Z") && text.contains("RECURRENCE-ID:20270102T090000Z")
+    assert text.contains("DTSTART:20270103T110000Z\r\nDTEND:20270103T120000Z\r\nRECURRENCE-ID:20270103T090000Z")
+    assert !text.contains("RRULE") && !text.contains("TZID")
+    assert limited(root, mut z, r).kids.len() == 3
+    assert limited(root, mut z, Range { from: r.to, to: r.to + DAY }).kids.len() == 2
+    let days = file_with("VEVENT", ["DTSTART;VALUE=DATE:20270101\nRRULE:FREQ=DAILY"])?
+    assert (expanded(days, mut z, r) ?? root).to_ics().contains("DTSTART;VALUE=DATE:20270103\r\nRECURRENCE-ID;VALUE=DATE:20270103")
+}

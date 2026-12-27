@@ -1,0 +1,7 @@
+/// CalDAV server library: your code stores the calendars, this package speaks the protocol.
+Package {
+    name: "caldav"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "xml", source: .Blood }]
+}

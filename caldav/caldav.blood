@@ -1,0 +1,433 @@
+/// CalDAV (RFC 4791, with RFC 6638 invitations) as one function: hand [[handle]] an HTTP request and send back what it returns.
+/// Where the calendars come from is a layer you write for [[Calendars]].
+namespace caldav
+
+@derive(Eq, Show, std.Json)
+pub struct Header {
+    pub name: str
+    pub value: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Request {
+    pub method: str
+    /// As sent, still percent-encoded.
+    pub path: str
+    pub headers: Vec<Header> = []
+    pub body: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Response {
+    pub status: u64
+    pub headers: Vec<Header> = []
+    pub body: str = ""
+}
+
+/// The value of header `name` in any letter case, or an empty string.
+pub fn Request.header(r: Request, name: str) -> str {
+    for h in r.headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) { return h.value.clone() }
+    }
+    ""
+}
+
+pub struct Options {
+    /// Where the server is mounted, such as `/caldav`. Apple Calendar finds it through
+    /// `/.well-known/caldav`, so route that path to [[handle]] too.
+    pub base: str = ""
+    /// Shown by browsers when they ask for the password.
+    pub realm: str = "CalDAV"
+    /// The current time in Unix seconds, which goes on invitations and busy times.
+    pub now: i64 = 0
+}
+
+/// The request ends here with `response`.
+priv struct Stop {
+    response: Response
+}
+
+priv const METHODS: str = "OPTIONS, GET, HEAD, PUT, DELETE, COPY, MOVE, PROPFIND, PROPPATCH, MKCALENDAR, MKCOL, REPORT"
+/// With people to share calendars with.
+priv const SOCIAL_METHODS: str = "$METHODS, POST, ACL"
+
+priv fn stop(status: u64, text: str) -> Stop {
+    Stop { response: Response { status, headers: [Header { name: "Content-Type", value: "text/plain; charset=utf-8" }], body: "$text\n" } }
+}
+
+priv fn xml_response(status: u64, body: str) -> Response {
+    Response { status, headers: [Header { name: "Content-Type", value: "application/xml; charset=utf-8" }], body: "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n$body" }
+}
+
+/// The named rule (RFC 4791 §1.3) that the request broke; `inner` is XML.
+priv fn broken(status: u64, rule: str, inner: str) -> Stop {
+    let out = "<D:error$OPEN"
+    push_element(mut out, rule, inner)
+    out.push("</D:error>")
+    Stop { response: xml_response(status, out) }
+}
+
+/// Answers one request. Every failure is a response too.
+pub fn handle(req: Request, options: Options) -> Response needs { Calendars } {
+    let people = Calendars.people()
+    let res = answer(req, options, people) catch { Stop { response } => response }
+    let more = if people.is_empty() { "" } else { ", access-control, calendar-schedule, calendar-auto-schedule, calendarserver-sharing, calendarserver-principal-search" }
+    res.headers.push(Header { name: "DAV", value: "1, 3, extended-mkcol, calendar-access$more" })
+    if req.method == "HEAD" { res.body = "" }
+    res
+}
+
+priv fn answer(req: Request, options: Options, people: Vec<Person>) -> Response needs { Calendars } fails { Stop } {
+    let methods = if people.is_empty() { METHODS } else { SOCIAL_METHODS }
+    if req.method == "OPTIONS" {
+        return Response { status: 200, headers: [Header { name: "Allow", value: methods }] }
+    }
+    let base = options.base
+    if req.path.split("?")[0] == "/.well-known/caldav" {
+        return Response { status: 301, headers: [Header { name: "Location", value: "$base/" }] }
+    }
+    let ctx = Context { user: login(req, options)?, base: base.clone(), now: options.now, people: people.clone() }
+    if !people.any({ p => p.id == ctx.user }) { ctx.people = [] }
+    let path = segments(req.path, base) catch { _ => fail stop(400, "Bad path") }
+    let .Some(at) = path else { fail stop(404, "Not found") }
+    if at.len() > 3 { fail stop(404, "Not found") }
+    match req.method {
+        "PROPFIND" => propfind(req, ctx, at)?,
+        "PROPPATCH" => proppatch(req, ctx, at)?,
+        "REPORT" => report(req, ctx, at)?,
+        "MKCALENDAR" | "MKCOL" if at.len() == 2 => make_calendar(req, ctx, at)?,
+        "GET" | "HEAD" if at.len() == 3 => {
+            let r = find(ctx, at)?
+            Response { status: 200, headers: headers_for(ctx, r), body: r.event.ics }
+        },
+        "PUT" if at.len() == 3 => put(req, ctx, at)?,
+        "DELETE" if at.len() >= 2 => delete(req, ctx, at)?,
+        "COPY" | "MOVE" if at.len() == 3 => transfer(req, ctx, at)?,
+        "POST" if at.len() == 2 && social(ctx) => {
+            if at[0] == ctx.user && at[1] == OUTBOX { ask_busy(ctx, req)? } else { share(ctx, need_place(ctx, at)?, body_of(req, "S:share")?)? }
+        },
+        "ACL" if at.len() == 2 && social(ctx) => set_acl(ctx, need_place(ctx, at)?, body_of(req, "D:acl")?)?,
+        _ => {
+            let no = stop(405, "Method not allowed")
+            no.response.headers.push(Header { name: "Allow", value: methods })
+            fail no
+        },
+    }
+}
+
+priv fn headers_for(ctx: Context, r: Resource) -> Vec<Header> {
+    let out: Vec<Header> = [Header { name: "Content-Type", value: "text/calendar; charset=utf-8" }, Header { name: "ETag", value: etag(r.event.ics) }]
+    if schedule_tag(ctx, r.place, r.event.ics) is .Some(tag) { out.push(Header { name: "Schedule-Tag", value: tag }) }
+    out
+}
+
+/// The user in the Basic credentials, once the layer accepted them.
+priv fn login(req: Request, options: Options) -> str needs { Calendars } fails { Stop } {
+    let given = req.header("authorization")
+    if given.len() > 6 && std.text.eq_ignore_ascii_case(given[0..6], "basic ") {
+        let plain = decode_basic(given[6..].trim()) ?? ""
+        if (try plain.find(":")).ok() is .Some(colon) {
+            let user = plain[0..colon].clone()
+            let password = plain[colon + 1..].clone()
+            if !user.is_empty() && Calendars.login(user, password) { return user }
+        }
+    }
+    let no = stop(401, "Sign in")
+    no.response.headers.push(Header { name: "WWW-Authenticate", value: "Basic realm=\"${options.realm}\", charset=\"UTF-8\"" })
+    fail no
+}
+
+priv fn decode_basic(text: str) -> str fails { std.Malformed } {
+    std.text.from_utf8(std.enc.base64_decode_vec(text, .Standard)?)?
+}
+
+/// The decoded parts of a path below `base`, or `.None` for a path outside it.
+priv fn segments(path: str, base: str) -> Option<Vec<str>> fails { std.Malformed } {
+    let bare = path.split("?")[0]
+    if !bare.starts_with(base) { return .None }
+    let rest = bare[base.len()..].clone()
+    if !rest.is_empty() && !rest.starts_with("/") { return .None }
+    let out: Vec<str> = []
+    for part in rest.split("/") {
+        if part.is_empty() { continue }
+        let text: str = ""
+        std.url.decode_segment(part, mut text)?
+        if text == "." || text == ".." || text.contains("/") || text.contains("\0") { fail malformed() }
+        out.push(text)
+    }
+    .Some(out)
+}
+
+/// The path below the server's own that `href`, a path or a whole URL, names.
+priv fn path_in(ctx: Context, href: str) -> Option<Vec<str>> {
+    let path = href.trim().clone()
+    if (try path.find("://")).ok() is .Some(scheme) {
+        let slash = path.find_from("/", scheme + 3) catch { NotFound { .. } => return .None }
+        path = path[slash..].clone()
+    }
+    if !path.starts_with("/") { return .None }
+    segments(path, ctx.base) catch { std.Malformed { .. } => return .None }
+}
+
+priv fn body_of(req: Request, root: str) -> Node fails { Stop } {
+    let node = parse_xml(req.body) catch { _ => fail stop(400, "The body isn't valid XML") }
+    if node.name != root { fail stop(400, "Expected a $root body") }
+    node
+}
+
+priv fn propfind(req: Request, ctx: Context, at: Vec<str>) -> Response needs { Calendars } fails { Stop } {
+    let want = if req.body.trim().is_empty() { want_all() } else { want_of(req, body_of(req, "D:propfind")?) }
+    let depth = req.header("depth")
+    if at.len() < 3 && depth != "0" && depth != "1" { fail broken(403, "D:propfind-finite-depth", "") }
+    let r = find(ctx, at)?
+    let out = "<D:multistatus$OPEN"
+    push_resource(mut out, ctx, r, want)
+    if depth == "1" {
+        for x in inside(ctx, r) { push_resource(mut out, ctx, x, want) }
+    }
+    out.push("</D:multistatus>")
+    xml_response(207, out)
+}
+
+/// Whether `p` is a property a client may set; if so, `c` gets it, or loses it without `set`.
+priv fn apply(mut c: Calendar, p: Node, set: bool) -> bool {
+    let value = if set { p.text.clone() } else { "" }
+    match p.name {
+        "D:displayname" => { c.name = value.clone() },
+        "C:calendar-description" => { c.description = value.clone() },
+        "C:calendar-timezone" => { c.timezone = value.clone() },
+        "A:calendar-color" => { c.color = value.clone() },
+        "A:calendar-order" => { c.order = value.clone() },
+        "C:schedule-calendar-transp" => { c.transparent = set && kid(p, "C:transparent").is_some() },
+        _ => { return false },
+    }
+    true
+}
+
+priv fn proppatch(req: Request, ctx: Context, at: Vec<str>) -> Response needs { Calendars } fails { Stop } {
+    let update = body_of(req, "D:propertyupdate")?
+    let r = find(ctx, at)?
+    let c = r.place.calendar.clone()
+    let good: Vec<str> = []
+    let bad: Vec<str> = []
+    for change in update.kids {
+        let .Some(prop) = kid(change, "D:prop") else { continue }
+        for p in prop.kids {
+            let ok = r.kind is .Calendar && apply(mut c, p, change.name == "D:set")
+            if ok { good.push(p.name.clone()) } else { bad.push(p.name.clone()) }
+        }
+    }
+    // All or nothing (RFC 4918 §9.2).
+    let status: u64 = if bad.is_empty() { 200 } else { 424 }
+    if bad.is_empty() && !good.is_empty() {
+        save_place(ctx, Place { calendar: c, ..r.place }) catch { Refused { .. } => { status = 403 } }
+    }
+    let out = "<D:multistatus$OPEN<D:response><D:href>${escaped(r.href)}</D:href>"
+    push_names(mut out, good, status)
+    push_names(mut out, bad, 403)
+    out.push("</D:response></D:multistatus>")
+    xml_response(207, out)
+}
+
+priv fn push_names(mut out: str, names: Vec<str>, status: u64) {
+    if names.is_empty() { return }
+    let inner: str = ""
+    for n in names { push_element(mut inner, n, "") }
+    push_propstat(mut out, inner, status)
+}
+
+/// `MKCALENDAR`, or the same as an extended `MKCOL` (RFC 5689) for hosts that don't let the former
+/// through, such as Cloudflare Workers.
+priv fn make_calendar(req: Request, ctx: Context, at: Vec<str>) -> Response needs { Calendars } fails { Stop } {
+    if at[0] != ctx.user { fail stop(403, "Not your calendars") }
+    let id = at[1].clone()
+    if find_place(ctx, ctx.user, id).is_some() || social(ctx) && (id == INBOX || id == OUTBOX) { fail broken(403, "D:resource-must-be-null", "") }
+    // A calendar that doesn't say what it's for takes everything (§5.2.3).
+    let c = Calendar { id: id.clone(), name: id.clone(), components: ["VEVENT", "VTODO", "VJOURNAL"] }
+    let is_calendar = req.method == "MKCALENDAR"
+    if !req.body.trim().is_empty() {
+        let root = body_of(req, if is_calendar { "C:mkcalendar" } else { "D:mkcol" })?
+        for change in root.kids {
+            let .Some(prop) = kid(change, "D:prop") else { continue }
+            for p in prop.kids {
+                if p.name == "C:supported-calendar-component-set" {
+                    c.components = []
+                    for comp in p.kids {
+                        let kind = std.text.upper(attr(comp, "name"))
+                        if !among(kind, KINDS) { fail broken(403, "C:supported-calendar-component", "") }
+                        c.components.push(kind)
+                    }
+                    if c.components.is_empty() { fail broken(403, "C:supported-calendar-component", "") }
+                }
+                if p.name == "D:resourcetype" && kid(p, "C:calendar").is_some() { is_calendar = true }
+                let _ = apply(mut c, p, true)
+            }
+        }
+    }
+    if !is_calendar { fail broken(403, "D:valid-resourcetype", "") }
+    Calendars.save_calendar(ctx.user, c) catch { _ => fail stop(403, "You can't add calendars here") }
+    Response { status: 201 }
+}
+
+/// Checks `If-Match` and its relatives against the stored event.
+priv fn check_match(req: Request, ctx: Context, p: Place, current: Option<Event>) fails { Stop } {
+    let tag: str = ""
+    let schedule: str = ""
+    if current is .Some(e) {
+        tag = etag(e.ics)
+        schedule = schedule_tag(ctx, p, e.ics) ?? ""
+    }
+    let wanted = req.header("if-match")
+    if !wanted.is_empty() && !lists(wanted, tag) { fail stop(412, "The event changed in the meantime") }
+    let unwanted = req.header("if-none-match")
+    if !unwanted.is_empty() && lists(unwanted, tag) { fail stop(412, "The event exists already") }
+    let known = req.header("if-schedule-tag-match")
+    if !known.is_empty() && !lists(known, schedule) { fail stop(412, "The event changed in the meantime") }
+}
+
+priv fn lists(header: str, tag: str) -> bool {
+    if tag.is_empty() { return false }
+    if header.trim() == "*" { return true }
+    for part in header.split(",") {
+        // Proxies that compress a response mark its ETag as weak, and the client sends that back.
+        let given = part.trim().replace("W/", "")
+        if given == tag { return true }
+    }
+    false
+}
+
+priv fn put(req: Request, ctx: Context, at: Vec<str>) -> Response needs { Calendars } fails { Stop } {
+    let .Some(p) = find_place(ctx, at[0], at[1]) else {
+        if at[0] != ctx.user { fail stop(403, "Not your calendar") }
+        fail stop(409, "No such calendar")
+    }
+    let name = at[2].clone()
+    need_write(p, event_href(p, name))?
+    let kind = std.text.lower(req.header("content-type"))
+    if !kind.is_empty() && !kind.starts_with("text/calendar") { fail stop(415, "Expected text/calendar") }
+    if req.body.len() > MAX_EVENT { fail broken(403, "C:max-resource-size", "") }
+    let root = parse_ics(req.body) catch { _ => fail broken(403, "C:valid-calendar-data", "") }
+    let old = event_in(p, name)
+    check_match(req, ctx, p, old)?
+    check_fits(p, name, root, "")?
+    let new = root.clone()
+    let before: Option<Component> = .None
+    if Calendars.event(p.owner, p.calendar.id, name) is .Some(e) {
+        if (try parse_ics(e.ics)).ok() is .Some(o) {
+            if !p.mine { keep_private(mut new, o) }
+            before = .Some(o)
+        }
+    } else if !p.mine {
+        keep_private(mut new, Component { kind: "VCALENDAR", fields: [], kids: [] })
+    }
+    schedule(ctx, p, name, before, mut new, !req.header("if-schedule-tag-match").is_empty())?
+    // The client's own bytes, unless something in them had to change.
+    let ics = if new == root { req.body.clone() } else { new.to_ics() }
+    Calendars.save(p.owner, p.calendar.id, Event { name: name.clone(), ics }) catch { _ => fail stop(403, "This event can't be saved") }
+    let res = Response { status: if old.is_some() { 204 } else { 201 } }
+    if event_in(p, name) is .Some(saved) {
+        if schedule_tag(ctx, p, saved.ics) is .Some(tag) { res.headers.push(Header { name: "Schedule-Tag", value: tag }) }
+        // An ETag tells the client its copy is the stored one, so only send it when that's true.
+        if saved.ics == req.body { res.headers.push(Header { name: "ETag", value: etag(saved.ics) }) }
+    }
+    res
+}
+
+/// Whether `root` can be stored as `name` in the calendar. `leaving` is an event it replaces there.
+priv fn check_fits(p: Place, name: str, root: Component, leaving: str) needs { Calendars } fails { Stop } {
+    let .Some(new) = identity(root) else { fail broken(403, "C:valid-calendar-object-resource", "") }
+    if !p.calendar.components.contains(new.kind) { fail broken(403, "C:supported-calendar-component", "") }
+    for e in Calendars.events(p.owner, p.calendar.id) {
+        if e.name == leaving { continue }
+        let same = e.ics.contains(new.uid) && uid_of(e) == new.uid
+        if same != (e.name == name) {
+            if e.name == name && uid_of(e).is_empty() { continue }
+            fail broken(403, "C:no-uid-conflict", "<D:href>${escaped(event_href(p, e.name))}</D:href>")
+        }
+    }
+}
+
+/// `COPY` and `MOVE` of an event to the `Destination`.
+priv fn transfer(req: Request, ctx: Context, at: Vec<str>) -> Response needs { Calendars } fails { Stop } {
+    let r = find(ctx, at)?
+    if !(r.kind is .Event) { fail stop(403, "Only events can be copied") }
+    let .Some(to) = path_in(ctx, req.header("destination")) else { fail stop(502, "The destination is on another server") }
+    if to.len() != 3 { fail broken(403, "C:calendar-collection-location-ok", "") }
+    let .Some(p) = find_place(ctx, to[0], to[1]) else { fail stop(409, "No such calendar") }
+    need_write(p, event_href(p, to[2]))?
+    check_match(req, ctx, r.place, .Some(r.event.clone()))?
+    let inside = p.owner == r.place.owner && p.calendar.id == r.place.calendar.id
+    if inside && to[2] == r.event.name { fail stop(403, "The source and the destination are the same") }
+    let moves = req.method == "MOVE"
+    if moves {
+        need_write(r.place, r.href)?
+        // An event shared with them isn't theirs to take away.
+        if !r.place.mine && !inside { need_mine(r.place)? }
+    }
+    let .Some(e) = Calendars.event(r.place.owner, r.place.calendar.id, r.event.name) else { fail stop(404, "No such event") }
+    let ics = if r.place.mine { e.ics.clone() } else { r.event.ics.clone() }
+    let root = parse_ics(ics) catch { _ => fail broken(403, "C:valid-calendar-data", "") }
+    let target = Calendars.event(p.owner, p.calendar.id, to[2])
+    if target.is_some() && std.text.upper(req.header("overwrite")) == "F" { fail stop(412, "The destination exists already") }
+    check_fits(p, to[2], root, if moves && inside { r.event.name } else { "" })?
+    // An invitation stays one event with one owner, wherever that owner keeps it.
+    if schedule_tag(ctx, r.place, ics).is_some() && !(moves && p.owner == r.place.owner) {
+        fail broken(403, "C:unique-scheduling-object-resource", "<D:href>${escaped(r.href)}</D:href>")
+    }
+    if moves { Calendars.delete(r.place.owner, r.place.calendar.id, r.event.name) catch { _ => fail stop(403, "This event can't be moved") } }
+    Calendars.save(p.owner, p.calendar.id, Event { name: to[2].clone(), ics: ics.clone() }) catch { _ => fail stop(403, "This event can't be saved there") }
+    let headers: Vec<Header> = []
+    if schedule_tag(ctx, p, ics) is .Some(tag) { headers.push(Header { name: "Schedule-Tag", value: tag }) }
+    Response { status: if target.is_some() { 204 } else { 201 }, headers }
+}
+
+/// Empty when the stored file has none.
+priv fn uid_of(e: Event) -> str {
+    let root = parse_ics(e.ics) catch { std.Malformed { .. } => return "" }
+    if identity(root) is .Some(i) { i.uid.clone() } else { "" }
+}
+
+priv fn delete(req: Request, ctx: Context, at: Vec<str>) -> Response needs { Calendars } fails { Stop } {
+    let r = find(ctx, at)?
+    let p = r.place.clone()
+    match r.kind {
+        .Event => {
+            need_write(p, r.href)?
+            check_match(req, ctx, p, .Some(r.event.clone()))?
+            withdraw(ctx, p, r.event, req.header("schedule-reply") != "F")
+            Calendars.delete(p.owner, p.calendar.id, at[2]) catch { _ => fail stop(403, "This event can't be deleted") }
+        },
+        .Message => { Calendars.delete(p.owner, p.calendar.id, at[2]) catch { _ => fail stop(403, "This message can't be deleted") } },
+        .Calendar if !p.mine => {
+            // It only leaves their list.
+            for c in Calendars.calendars(p.owner) {
+                if c.id != p.calendar.id { continue }
+                let kept = c.clone()
+                set_share(mut kept, ctx.user, .None)
+                Calendars.save_calendar(p.owner, kept) catch { _ => fail stop(403, "This calendar can't be left") }
+            }
+        },
+        .Calendar => {
+            need_write(p, r.href)?
+            if social(ctx) {
+                let others = false
+                for c in Calendars.calendars(ctx.user) {
+                    if c.id != p.calendar.id && c.id != INBOX && !c.read_only && c.components.contains("VEVENT") { others = true }
+                }
+                if p.calendar.components.contains("VEVENT") && !others { fail broken(403, "C:default-calendar-needed", "") }
+                for e in Calendars.events(p.owner, p.calendar.id) { withdraw(ctx, p, e, true) }
+            }
+            Calendars.delete_calendar(ctx.user, p.calendar.id) catch { _ => fail stop(403, "This calendar can't be deleted") }
+        },
+        _ => { fail stop(403, "This can't be deleted") },
+    }
+    Response { status: 204 }
+}
+
+/// Before an event goes: tells the people in it.
+priv fn withdraw(ctx: Context, p: Place, e: Event, answer: bool) needs { Calendars } {
+    if !social(ctx) { return }
+    let owner = person_of(ctx, p.owner) ?? return
+    if (try parse_ics(e.ics)).ok() is .Some(root) { unschedule(ctx, owner, root, answer) }
+}
+

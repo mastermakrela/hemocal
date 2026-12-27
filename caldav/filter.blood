@@ -1,0 +1,166 @@
+/// calendar-query filters and partial files (RFC 4791 §9.6 and §9.7).
+namespace caldav
+
+/// The rule `filter` breaks, if any, so that matching doesn't have to look out for mistakes.
+priv fn filter_fault(filter: Node) -> Option<str> {
+    let valid = "C:valid-filter"
+    if filter.kids.len() != 1 || filter.kids[0].name != "C:comp-filter" || attr(filter.kids[0], "name") != "VCALENDAR" { return .Some(valid) }
+    fault_in(filter.kids[0])
+}
+
+priv fn fault_in(n: Node) -> Option<str> {
+    let may_hold = match n.name {
+        "C:comp-filter" => "C:is-not-defined C:time-range C:prop-filter C:comp-filter",
+        "C:prop-filter" => "C:is-not-defined C:time-range C:text-match C:param-filter",
+        "C:param-filter" => "C:is-not-defined C:text-match",
+        _ => "",
+    }
+    if n.name != "C:time-range" && n.name != "C:text-match" && n.name != "C:is-not-defined" && attr(n, "name").is_empty() { return .Some("C:valid-filter") }
+    if n.name == "C:time-range" && range_of(n).is_none() { return .Some("C:valid-filter") }
+    if n.name == "C:text-match" {
+        let collation = attr(n, "collation")
+        if !(collation.is_empty() || collation == "i;ascii-casemap" || collation == "i;octet") { return .Some("C:supported-collation") }
+    }
+    for k in n.kids {
+        if !may_hold.split(" ").contains(k.name) { return .Some("C:supported-filter") }
+        if fault_in(k) is .Some(f) { return .Some(f) }
+    }
+    .None
+}
+
+/// Whether the file passes a filter without faults.
+priv fn passes(filter: Node, root: Component, floating: str) -> bool {
+    let z = zones_of(root, floating)
+    let top = filter.kids[0].clone()
+    if kid(top, "C:is-not-defined").is_some() { return false }
+    for f in top.kids {
+        if f.name == "C:prop-filter" && !has_prop(f, root, mut z) { return false }
+        if f.name == "C:comp-filter" && !has_comp(f, root, root, .None, mut z) { return false }
+    }
+    true
+}
+
+/// `parent` is the file, or its component at `part`.
+priv fn has_comp(filter: Node, root: Component, parent: Component, part: Option<u64>, mut z: Zones) -> bool {
+    let kind = std.text.upper(attr(filter, "name"))
+    if kid(filter, "C:is-not-defined").is_some() { return !parent.kids.any({ c => c.kind == kind }) }
+    let range: Option<Range> = .None
+    if kid(filter, "C:time-range") is .Some(t) { range = range_of(t) }
+    let shown: Vec<bool> = []
+    if range is .Some(r) {
+        if part.is_none() { shown = hits(root, mut z, r) }
+    }
+    for i in 0..parent.kids.len() {
+        let c = parent.kids[i].clone()
+        if c.kind != kind { continue }
+        if range is .Some(r) {
+            let there = if part is .Some(p) { c.kind == "VALARM" && alarm_hits(root, mut z, p, c, r) } else { shown[i] }
+            if !there { continue }
+        }
+        let good = true
+        for f in filter.kids {
+            if f.name == "C:prop-filter" && !has_prop(f, c, mut z) { good = false }
+            if f.name == "C:comp-filter" && good && !has_comp(f, root, c, .Some(i), mut z) { good = false }
+        }
+        if good { return true }
+    }
+    false
+}
+
+priv fn has_prop(filter: Node, c: Component, mut z: Zones) -> bool {
+    let name = std.text.upper(attr(filter, "name"))
+    let missing = kid(filter, "C:is-not-defined").is_some()
+    for f in c.fields {
+        if f.name != name { continue }
+        if missing { return false }
+        let good = true
+        for k in filter.kids {
+            let ok = match k.name {
+                "C:time-range" => {
+                    let r = range_of(k) ?? Range { from: 0, to: 0 }
+                    if read_time(mut z, f, f.value) is .Some(t) { r.from <= t.utc && t.utc < r.to } else { false }
+                },
+                "C:text-match" => text_matches(k, plain(f.value)),
+                "C:param-filter" => {
+                    let value = param(f, std.text.upper(attr(k, "name")))
+                    if kid(k, "C:is-not-defined").is_some() {
+                        value.is_none()
+                    } else if value is .Some(v) {
+                        if kid(k, "C:text-match") is .Some(t) { text_matches(t, v) } else { true }
+                    } else {
+                        false
+                    }
+                },
+                _ => true,
+            }
+            if !ok { good = false }
+        }
+        if good { return true }
+    }
+    missing
+}
+
+/// A TEXT value without its backslashes.
+priv fn plain(value: str) -> str {
+    value.replace("\\\\", "\0").replace("\\n", "\n").replace("\\N", "\n").replace("\\", "").replace("\0", "\\")
+}
+
+priv fn text_matches(n: Node, value: str) -> bool {
+    let octets = attr(n, "collation") == "i;octet"
+    let found = if octets { value.contains(n.text) } else { folded(value).contains(folded(n.text)) }
+    found != (attr(n, "negate-condition") == "yes")
+}
+
+/// Only ASCII letters, which is what `i;ascii-casemap` means.
+priv fn folded(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    out.to_str() ?? ""
+}
+
+/// The parts of `ics` that a `calendar-data` element asks for.
+/// `.None` when it has too many occurrences to expand.
+priv fn part_of(want: Node, ics: str, floating: str) -> Option<str> {
+    if want.kids.is_empty() { return .Some(ics.clone()) }
+    let root = parse_ics(ics) catch { std.Malformed { .. } => return .Some(ics.clone()) }
+    let z = zones_of(root, floating)
+    if kid(want, "C:expand") is .Some(n) {
+        if range_of(n) is .Some(r) { root = expanded(root, mut z, r) ?? return .None }
+    } else if kid(want, "C:limit-recurrence-set") is .Some(n) {
+        if range_of(n) is .Some(r) { root = limited(root, mut z, r) }
+    }
+    if kid(want, "C:limit-freebusy-set") is .Some(n) {
+        if range_of(n) is .Some(r) {
+            for c in mut root.kids {
+                if c.kind == "VFREEBUSY" { c.fields.retain { f => f.name != "FREEBUSY" || busy_in(Component { kind: "", fields: [f.clone()], kids: [] }, r).len() > 0 } }
+            }
+        }
+    }
+    if kid(want, "C:comp") is .Some(n) { root = picked(n, root) }
+    .Some(root.to_ics())
+}
+
+priv fn picked(want: Node, c: Component) -> Component {
+    if want.kids.is_empty() { return c.clone() }
+    let out = Component { kind: c.kind.clone(), fields: [], kids: [] }
+    for f in c.fields {
+        let found = kid(want, "C:allprop").is_some()
+        let empty = false
+        for p in want.kids {
+            if p.name != "C:prop" || std.text.upper(attr(p, "name")) != f.name { continue }
+            found = true
+            empty = attr(p, "novalue") == "yes"
+        }
+        if found { out.fields.push(Field { name: f.name.clone(), params: f.params.clone(), value: if empty { "" } else { f.value.clone() } }) }
+    }
+    for k in c.kids {
+        if kid(want, "C:allcomp").is_some() { out.kids.push(k.clone()) }
+        for w in want.kids {
+            if w.name == "C:comp" && std.text.upper(attr(w, "name")) == k.kind { out.kids.push(picked(w, k)) }
+        }
+    }
+    out
+}

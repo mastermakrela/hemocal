@@ -1,0 +1,670 @@
+/// Invitations (RFC 6638): saving an event with attendees delivers it to them, and their answers come
+/// back the same way.
+namespace caldav
+
+@derive(Copy, Eq, Show)
+priv enum Role { Nobody, Organizer, Attendee }
+
+priv fn organizer_of(root: Component) -> Option<Field> {
+    for c in root.kids {
+        for f in c.fields {
+            if f.name == "ORGANIZER" { return .Some(f.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn is_at(ctx: Context, p: Person, address: str) -> bool {
+    if person_at(ctx, address) is .Some(found) { found.id == p.id } else { false }
+}
+
+priv fn attends(ctx: Context, p: Person, c: Component) -> bool {
+    c.fields.any({ f => f.name == "ATTENDEE" && is_at(ctx, p, f.value) })
+}
+
+/// What `p` has to do with the event.
+priv fn role_of(ctx: Context, p: Person, root: Component) -> Role {
+    let .Some(o) = organizer_of(root) else { return .Nobody }
+    if is_at(ctx, p, o.value) { return .Organizer }
+    if root.kids.any({ c => attends(ctx, p, c) }) { .Attendee } else { .Nobody }
+}
+
+/// Whether the client leaves messages about this address to the server.
+priv fn by_server(f: Field) -> bool { std.text.upper(param(f, "SCHEDULE-AGENT") ?? "SERVER") == "SERVER" }
+
+/// The component for the same occurrence: `.None` is the event itself.
+priv fn part_at(root: Component, mut z: Zones, id: Option<i64>) -> Option<u64> {
+    for i in 0..root.kids.len() {
+        let c = root.kids[i].clone()
+        if c.kind == "VTIMEZONE" { continue }
+        let own: Option<i64> = .None
+        if time_of(mut z, c, "RECURRENCE-ID") is .Some(t) { own = .Some(t.utc) }
+        if own == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn id_of(mut z: Zones, c: Component) -> Option<i64> {
+    let t = time_of(mut z, c, "RECURRENCE-ID") ?? return .None
+    .Some(t.utc)
+}
+
+/// The file in a form that is the same for the same meaning. `except` names properties to skip;
+/// `own` keeps only that person's answers, so that other people's don't count as a change.
+priv fn digest(ctx: Context, root: Component, except: Vec<str>, own: Option<Person>) -> str {
+    let out: Vec<str> = []
+    for f in root.fields {
+        let g = f.clone()
+        if except.contains(f.name) || except.contains("X-") && f.name.starts_with("X-") { continue }
+        if f.name == "ATTENDEE" || f.name == "ORGANIZER" {
+            for n in ["SCHEDULE-STATUS", "SCHEDULE-FORCE-SEND", "RSVP"] { set_param(mut g, n, .None) }
+            if own is .Some(p) {
+                if !is_at(ctx, p, f.value) { set_param(mut g, "PARTSTAT", .None) }
+            }
+        }
+        let params: Vec<str> = []
+        for p in params_of(g) { params.push("${p.0}=${p.1}") }
+        params.sort()
+        out.push("${g.name};${std.text.join(params, ";")}:${g.value}")
+    }
+    for c in root.kids {
+        if !except.contains(c.kind) { out.push("${c.kind}{${digest(ctx, c, except, own)}}") }
+    }
+    out.sort()
+    std.text.join(out, "\n")
+}
+
+/// Changes with every edit, but not when someone else's answer comes in (§3.2.10).
+/// `.None` for events without an organizer or attendees.
+// shortcut: an answer to a single occurrence adds an override and so changes the tag. The client then
+// reloads the event before it saves; ignore such overrides if that gets in the way.
+priv fn schedule_tag(ctx: Context, p: Place, ics: str) -> Option<str> {
+    if !social(ctx) || !ics.contains("ORGANIZER") { return .None }
+    let owner = person_of(ctx, p.owner) ?? return .None
+    let root = parse_ics(ics) catch { std.Malformed { .. } => return .None }
+    if role_of(ctx, owner, root) is .Nobody { return .None }
+    .Some(etag(digest(ctx, root, ["DTSTAMP", "LAST-MODIFIED"], .Some(owner))))
+}
+
+/// Where new invitations go: the first calendar that holds that kind of thing.
+priv fn default_calendar(user: str, kind: str) -> Option<Calendar> needs { Calendars } {
+    for c in Calendars.calendars(user) {
+        if c.id != INBOX && !c.read_only && c.components.contains(kind) { return .Some(c.clone()) }
+    }
+    .None
+}
+
+/// A stored event and where it is.
+priv struct Found {
+    calendar: str
+    name: str
+    root: Component
+}
+
+priv fn find_uid(user: str, uid: str) -> Option<Found> needs { Calendars } {
+    for c in Calendars.calendars(user) {
+        if c.id == INBOX { continue }
+        for e in Calendars.events(user, c.id) {
+            if !e.ics.contains(uid) || uid_of(e) != uid { continue }
+            if (try parse_ics(e.ics)).ok() is .Some(root) { return .Some(Found { calendar: c.id.clone(), name: e.name.clone(), root }) }
+        }
+    }
+    .None
+}
+
+/// What an organizer keeps to themselves, and what an attendee may set for themselves.
+priv const PRIVATE: [str; 3] = ["TRANSP", "PERCENT-COMPLETE", "COMPLETED"]
+
+/// The event as `address` is invited to it: without occurrences they aren't part of (§3.2.6).
+priv fn invitation(ctx: Context, root: Component, address: str) -> Option<Component> {
+    let out = Component { kind: "VCALENDAR", fields: [], kids: [] }
+    for f in root.fields {
+        if f.name != "METHOD" { out.fields.push(f.clone()) }
+    }
+    let gone: Vec<Field> = []
+    let master: Option<u64> = .None
+    let invited = false
+    for c in root.kids {
+        if c.kind != "VTIMEZONE" && !c.fields.any({ f => f.name == "ATTENDEE" && same_address(ctx, f.value, address) }) {
+            for f in c.fields {
+                if f.name == "RECURRENCE-ID" { gone.push(Field { name: "EXDATE", ..f.clone() }) }
+            }
+            continue
+        }
+        let copy = Component { kind: c.kind.clone(), fields: [], kids: [] }
+        if c.kind == "VTIMEZONE" {
+            copy = c.clone()
+        } else {
+            invited = true
+            if c.get("RECURRENCE-ID").is_none() { master = .Some(out.kids.len()) }
+            for f in c.fields {
+                if among(f.name, PRIVATE) { continue }
+                let g = f.clone()
+                if g.name == "ATTENDEE" || g.name == "ORGANIZER" {
+                    for n in ["SCHEDULE-STATUS", "SCHEDULE-FORCE-SEND", "SCHEDULE-AGENT"] { set_param(mut g, n, .None) }
+                }
+                copy.fields.push(g)
+            }
+        }
+        out.kids.push(copy)
+    }
+    if master is .Some(i) {
+        for g in gone { out.kids[i].fields.push(g.clone()) }
+    }
+    if invited { .Some(out) } else { .None }
+}
+
+priv fn same_address(ctx: Context, a: str, b: str) -> bool {
+    if std.text.lower(a.trim()) == std.text.lower(b.trim()) { return true }
+    if person_at(ctx, a) is .Some(p) { is_at(ctx, p, b) } else { false }
+}
+
+/// `root` as a message about it.
+priv fn message(ctx: Context, root: Component, method: str) -> Component {
+    let out = root.clone()
+    set_field(mut out, "METHOD", "", method)
+    for c in mut out.kids {
+        if c.kind == "VTIMEZONE" { continue }
+        set_field(mut c, "DTSTAMP", "", stamp(ctx.now, false))
+        if method == "CANCEL" {
+            set_field(mut c, "STATUS", "", "CANCELLED")
+            set_field(mut c, "SEQUENCE", "", "${(digits(c.get("SEQUENCE") ?? "") ?? 0) + 1}")
+        }
+    }
+    out
+}
+
+/// Puts `m` where the person's calendar app looks for news.
+priv fn notify(p: Person, m: Component) needs { Calendars } fails { Refused } {
+    let exists = false
+    for c in Calendars.calendars(p.id) {
+        if c.id == INBOX { exists = true }
+    }
+    if !exists { Calendars.save_calendar(p.id, Calendar { id: INBOX, name: "Inbox", components: [] })? }
+    let ics = m.to_ics()
+    Calendars.save(p.id, INBOX, Event { name: "${hashed(ics)}.ics", ics })?
+}
+
+/// Sends `m` and returns the SCHEDULE-STATUS code of §3.2.9.
+priv fn transmit(ctx: Context, from: Person, to: str, m: Component) -> str needs { Calendars } {
+    let .Some(p) = person_at(ctx, to) else {
+        return if Calendars.send(from, to, m.to_ics()) { "1.1" } else { "3.7" }
+    }
+    receive(ctx, p, m, true) catch { Refused { .. } => return "5.1" }
+    "1.2"
+}
+
+/// Works an organizer's message into the calendar of the attendee `p`. Without `news` it only
+/// updates an event that is there, for other people's answers.
+priv fn receive(ctx: Context, p: Person, m: Component, news: bool) needs { Calendars } fails { Refused } {
+    let .Some(id) = identity(m) else { fail Refused {} }
+    let copy = m.clone()
+    copy.fields.retain { f => f.name != "METHOD" }
+    let cancel = m.get("METHOD") == .Some("CANCEL")
+    let .Some(old) = find_uid(p.id, id.uid) else {
+        if cancel || !news { return }
+        let .Some(c) = default_calendar(p.id, id.kind) else { fail Refused {} }
+        Calendars.save(p.id, c.id, Event { name: "${hashed(id.uid)}.ics", ics: copy.to_ics() })?
+        return notify(p, m)?
+    }
+    // Nobody but its organizer can change an event by sending another one with its UID.
+    let theirs = (organizer_of(old.root) ?? fail Refused {}).value.clone()
+    let ours = (organizer_of(m) ?? fail Refused {}).value.clone()
+    if !same_address(ctx, theirs, ours) { fail Refused {} }
+    if cancel { copy = cancelled(old.root, m) } else { keep_own(mut copy, old.root, ctx, p) }
+    let ics = copy.to_ics()
+    if ics != old.root.to_ics() { Calendars.save(p.id, old.calendar, Event { name: old.name.clone(), ics })? }
+    if news { notify(p, m)? }
+}
+
+/// `old` with the occurrences in `m` marked as cancelled.
+priv fn cancelled(old: Component, m: Component) -> Component {
+    let out = old.clone()
+    let z = zones_of(old, "")
+    let zm = zones_of(m, "")
+    for c in m.kids {
+        if c.kind == "VTIMEZONE" { continue }
+        let id = id_of(mut zm, c)
+        for x in mut out.kids {
+            if x.kind == "VTIMEZONE" || id.is_some() && id_of(mut z, x) != id { continue }
+            set_field(mut x, "STATUS", "", "CANCELLED")
+            set_field(mut x, "SEQUENCE", "", c.get("SEQUENCE") ?? "1")
+        }
+    }
+    out
+}
+
+/// Carries the attendee's alarms and other settings of their own over from `old`.
+priv fn keep_own(mut new: Component, old: Component, ctx: Context, p: Person) {
+    let z = zones_of(old, "")
+    let zn = zones_of(new, "")
+    let hidden: Vec<Field> = []
+    let dropped: Vec<u64> = []
+    for i in 0..new.kids.len() {
+        if new.kids[i].kind == "VTIMEZONE" { continue }
+        let id = id_of(mut zn, new.kids[i])
+        let from = part_at(old, mut z, id) ?? part_at(old, mut z, .None) ?? continue
+        for f in old.kids[from].fields {
+            if among(f.name, PRIVATE) { new.kids[i].fields.push(f.clone()) }
+        }
+        for k in old.kids[from].kids {
+            if k.kind == "VALARM" { new.kids[i].kids.push(k.clone()) }
+        }
+        // They declined this occurrence by deleting it: don't bring it back.
+        for f in old.kids[from].fields {
+            if f.name != "EXDATE" || id.is_none() || part_for(ctx, p, new.kids[i]) != "DECLINED" { continue }
+            for v in f.value.split(",") {
+                if read_time(mut z, f, v) is .Some(t) {
+                    if t.utc == (id ?? t.utc) {
+                        hidden.push(Field { name: "EXDATE", params: f.params.clone(), value: v.clone() })
+                        dropped.push(i)
+                    }
+                }
+            }
+        }
+    }
+    let kids: Vec<Component> = []
+    for i in 0..new.kids.len() {
+        if !dropped.contains(i) { kids.push(new.kids[i].clone()) }
+    }
+    new.kids = kids
+    if part_at(new, mut zn, .None) is .Some(i) {
+        for h in hidden { new.kids[i].fields.push(h.clone()) }
+    }
+}
+
+/// The person's answer in one component.
+priv fn part_for(ctx: Context, p: Person, c: Component) -> str {
+    for f in c.fields {
+        if f.name == "ATTENDEE" && is_at(ctx, p, f.value) { return std.text.upper(param(f, "PARTSTAT") ?? "NEEDS-ACTION") }
+    }
+    "NEEDS-ACTION"
+}
+
+/// What moves an event: a change here asks everyone again (§3.2.8).
+priv fn schedule_of(c: Component) -> str {
+    let out: Vec<str> = []
+    for f in c.fields {
+        if among(f.name, ["DTSTART", "DTEND", "DURATION", "DUE", "RRULE", "RDATE", "EXDATE"]) { out.push("${f.name}${param(f, "TZID") ?? ""}:${f.value}") }
+    }
+    out.sort()
+    std.text.join(out, "\n")
+}
+
+/// The occurrence at `id`, a RECURRENCE-ID, as `master` describes it.
+priv fn occurrence(master: Component, mut z: Zones, id: Field) -> Component {
+    let out = master.clone()
+    let length: i64 = 0
+    let at = time_of(mut z, master, "DTSTART")
+    let ends = if master.kind == "VTODO" { "DUE" } else { "DTEND" }
+    if at is .Some(s) {
+        if time_of(mut z, master, ends) is .Some(e) { length = e.local - s.local }
+    }
+    out.fields.retain { f => !among(f.name, ["RRULE", "RDATE", "EXDATE", "DTSTART", "RECURRENCE-ID"]) }
+    out.fields.push(Field { name: "RECURRENCE-ID", ..id.clone() })
+    out.fields.push(Field { name: "DTSTART", ..id.clone() })
+    for f in mut out.fields {
+        if f.name != ends { continue }
+        if moment(id.value) is .Some(start) {
+            let text = stamp(start + length, id.value.len() == 8)
+            f.params = id.params.clone()
+            f.value = if id.value.ends_with("Z") || id.value.len() == 8 { text } else { text[0..15].clone() }
+        }
+    }
+    out
+}
+
+/// Every address invited to any part of `root`, each once.
+priv fn invited(ctx: Context, root: Component) -> Vec<Field> {
+    let out: Vec<Field> = []
+    for c in root.kids {
+        for f in c.fields {
+            if f.name == "ATTENDEE" && !out.any({ o => same_address(ctx, o.value, f.value) }) { out.push(f.clone()) }
+        }
+    }
+    out
+}
+
+/// Before `new` is stored at `name`: checks it, sends what it has to say, and notes how that went in it.
+/// `merge` is set when the client only knows an older version that differs in people's answers.
+priv fn schedule(ctx: Context, p: Place, name: str, old: Option<Component>, mut new: Component, merge: bool) needs { Calendars } fails { Stop } {
+    if !social(ctx) { return }
+    let owner = person_of(ctx, p.owner) ?? return
+    let before = old ?? Component { kind: "VCALENDAR", fields: [], kids: [] }
+    let was = role_of(ctx, owner, before)
+    let now = role_of(ctx, owner, new)
+    if organizer_of(new) is .Some(o) {
+        for c in new.kids {
+            if c.kind != "VTIMEZONE" && !same_address(ctx, c.get("ORGANIZER") ?? "", o.value) { fail broken(403, "C:same-organizer-in-all-components", "") }
+        }
+        if !p.mine && !(now is .Organizer) && old.is_none() { fail stop(403, "Only the owner of this calendar can organize events in it") }
+    }
+    if was is .Attendee && !(now is .Attendee) { fail broken(403, "C:allowed-attendee-scheduling-object-change", "") }
+    if was is .Organizer && !(now is .Organizer) { unschedule(ctx, owner, before, true) }
+    if now is .Nobody { return }
+    let uid = (identity(new) ?? return).uid
+    for c in Calendars.calendars(p.owner) {
+        if c.id == INBOX || c.id == p.calendar.id { continue }
+        for e in Calendars.events(p.owner, c.id) {
+            if e.ics.contains(uid) && uid_of(e) == uid {
+                let there = Place { calendar: c.clone(), href: calendar_href(ctx, p.owner, c.id), ..p.clone() }
+                fail broken(403, "C:unique-scheduling-object-resource", "<D:href>${escaped(event_href(there, e.name))}</D:href>")
+            }
+        }
+    }
+    if now is .Organizer { organize(ctx, owner, before, mut new, merge) } else { attend(ctx, owner, before, mut new, old.is_some())? }
+}
+
+priv fn organize(ctx: Context, owner: Person, old: Component, mut new: Component, merge: bool) needs { Calendars } {
+    let z = zones_of(old, "")
+    let zn = zones_of(new, "")
+    let master = part_at(old, mut z, .None)
+    for i in 0..new.kids.len() {
+        if new.kids[i].kind == "VTIMEZONE" { continue }
+        let id = id_of(mut zn, new.kids[i])
+        let same = part_at(old, mut z, id)
+        // A new override is a change only where it differs from what the event said for that day.
+        let was: Option<Component> = .None
+        if same is .Some(j) { was = .Some(old.kids[j].clone()) } else if master is .Some(j) {
+            for f in new.kids[i].fields {
+                if f.name == "RECURRENCE-ID" { was = .Some(occurrence(old.kids[j], mut z, f)) }
+            }
+        }
+        let .Some(w) = was else { continue }
+        let moved = schedule_of(w) != schedule_of(new.kids[i])
+        for f in mut new.kids[i].fields {
+            if f.name != "ATTENDEE" { continue }
+            for g in w.fields {
+                if g.name != "ATTENDEE" || !same_address(ctx, g.value, f.value) { continue }
+                set_param(mut f, "SCHEDULE-STATUS", param(g, "SCHEDULE-STATUS"))
+                if merge && !is_at(ctx, owner, f.value) { set_param(mut f, "PARTSTAT", param(g, "PARTSTAT")) }
+            }
+            if moved && !is_at(ctx, owner, f.value) { set_param(mut f, "PARTSTAT", .Some("NEEDS-ACTION")) }
+        }
+        let last = digits(w.get("SEQUENCE") ?? "") ?? 0
+        if moved && (digits(new.kids[i].get("SEQUENCE") ?? "") ?? 0) <= last { set_field(mut new.kids[i], "SEQUENCE", "", "${last + 1}") }
+    }
+    let skip: Vec<str> = ["DTSTAMP", "LAST-MODIFIED", "CREATED", "PRODID", "X-", "VTIMEZONE"]
+    for a in invited(ctx, new) {
+        if is_at(ctx, owner, a.value) || !by_server(a) { continue }
+        let .Some(m) = invitation(ctx, new, a.value) else { continue }
+        let force = param(a, "SCHEDULE-FORCE-SEND") is .Some(_)
+        if !force {
+            if invitation(ctx, old, a.value) is .Some(before) {
+                if digest(ctx, before, skip, .None) == digest(ctx, m, skip, .None) { continue }
+            }
+        }
+        let status = transmit(ctx, owner, a.value, message(ctx, m, "REQUEST"))
+        for c in mut new.kids {
+            for f in mut c.fields {
+                if f.name != "ATTENDEE" || !same_address(ctx, f.value, a.value) { continue }
+                set_param(mut f, "SCHEDULE-STATUS", .Some(status.clone()))
+                set_param(mut f, "SCHEDULE-FORCE-SEND", .None)
+            }
+        }
+    }
+    for a in invited(ctx, old) {
+        let still = invited(ctx, new).any({ n => same_address(ctx, n.value, a.value) && by_server(n) })
+        if still || !by_server(a) || is_at(ctx, owner, a.value) { continue }
+        if invitation(ctx, old, a.value) is .Some(m) { let _ = transmit(ctx, owner, a.value, message(ctx, m, "CANCEL")) }
+    }
+}
+
+/// An answer to the whole event, or to one occurrence.
+priv struct Answer {
+    id: Option<Field>
+    partstat: str
+}
+
+/// The organizer's words: an attendee can't change them (§3.2.2.1).
+priv const ORGANIZED: [str; 9] = ["DTSTART", "DTEND", "DUE", "DURATION", "RRULE", "RDATE", "SUMMARY", "LOCATION", "ORGANIZER"]
+
+priv fn attend(ctx: Context, owner: Person, old: Component, mut new: Component, exists: bool) needs { Calendars } fails { Stop } {
+    let o = organizer_of(new) ?? return
+    if !by_server(o) { return }
+    let z = zones_of(old, "")
+    let zn = zones_of(new, "")
+    let forbidden = broken(403, "C:allowed-attendee-scheduling-object-change", "")
+    let answers: Vec<Answer> = []
+    let master = part_at(old, mut z, .None)
+    for i in 0..new.kids.len() {
+        if new.kids[i].kind == "VTIMEZONE" { continue }
+        let id: Option<Field> = .None
+        for f in new.kids[i].fields {
+            if f.name == "RECURRENCE-ID" { id = .Some(f.clone()) }
+        }
+        let was: Option<Component> = .None
+        if part_at(old, mut z, id_of(mut zn, new.kids[i])) is .Some(j) { was = .Some(old.kids[j].clone()) } else if master is .Some(j) {
+            if id is .Some(f) { was = .Some(occurrence(old.kids[j], mut z, f)) }
+        }
+        let earlier = "NEEDS-ACTION"
+        if was is .Some(w) {
+            for n in ORGANIZED {
+                if spelled(w, n, mut z) != spelled(new.kids[i], n, mut zn) { fail forbidden }
+            }
+            earlier = part_for(ctx, owner, w)
+            if !attends(ctx, owner, new.kids[i]) && attends(ctx, owner, w) { fail forbidden }
+            // Everybody else's answer is as the organizer told it, whatever the client sends.
+            let mine: Vec<Field> = []
+            for f in new.kids[i].fields {
+                if f.name != "ATTENDEE" || is_at(ctx, owner, f.value) { mine.push(f.clone()) }
+            }
+            for f in w.fields {
+                if f.name == "ATTENDEE" && !is_at(ctx, owner, f.value) { mine.push(f.clone()) }
+            }
+            new.kids[i].fields = mine
+        } else if exists {
+            fail forbidden
+        }
+        let answer = part_for(ctx, owner, new.kids[i])
+        if attends(ctx, owner, new.kids[i]) && answer != earlier { answers.push(Answer { id, partstat: answer }) }
+        for f in new.kids[i].fields {
+            if f.name != "EXDATE" || was.is_none() { continue }
+            for v in f.value.split(",") {
+                let t = read_time(mut zn, f, v) ?? continue
+                if !excludes(was ?? new.kids[i], mut z, t.utc) { answers.push(Answer { id: .Some(Field { name: "RECURRENCE-ID", params: f.params.clone(), value: v.clone() }), partstat: "DECLINED" }) }
+            }
+        }
+    }
+    // Leaving out an occurrence without declining it isn't an answer.
+    for c in old.kids {
+        if c.kind == "VTIMEZONE" { continue }
+        let id = id_of(mut z, c)
+        if part_at(new, mut zn, id).is_some() { continue }
+        let .Some(i) = part_at(new, mut zn, .None) else { fail forbidden }
+        if !excludes(new.kids[i], mut zn, id ?? fail forbidden) { fail forbidden }
+    }
+    if answers.is_empty() { return }
+    let status = reply(ctx, owner, new, answers)
+    for c in mut new.kids {
+        for f in mut c.fields {
+            if f.name == "ORGANIZER" { set_param(mut f, "SCHEDULE-STATUS", .Some(status.clone())) }
+        }
+    }
+}
+
+priv fn excludes(c: Component, mut z: Zones, id: i64) -> bool {
+    for f in c.fields {
+        if f.name != "EXDATE" { continue }
+        for v in f.value.split(",") {
+            if read_time(mut z, f, v) is .Some(t) {
+                if t.utc == id { return true }
+            }
+        }
+    }
+    false
+}
+
+/// The value of a property for comparing: times by when they are, texts without their escapes.
+priv fn spelled(c: Component, name: str, mut z: Zones) -> str {
+    let out: Vec<str> = []
+    for f in c.fields {
+        if f.name != name { continue }
+        if name == "DTSTART" || name == "DTEND" || name == "DUE" {
+            if read_time(mut z, f, f.value) is .Some(t) {
+                out.push("${t.utc}")
+                continue
+            }
+        }
+        out.push(if name == "ORGANIZER" { std.text.lower(f.value) } else { plain(f.value.trim()) })
+    }
+    std.text.join(out, "\n")
+}
+
+/// Sends the attendee's answers to the organizer and returns the status.
+priv fn reply(ctx: Context, from: Person, root: Component, answers: Vec<Answer>) -> str needs { Calendars } {
+    let o = organizer_of(root) ?? return "5.1"
+    let z = zones_of(root, "")
+    let m = Component { kind: "VCALENDAR", fields: root.fields.clone(), kids: [] }
+    for c in root.kids {
+        if c.kind == "VTIMEZONE" { m.kids.push(c.clone()) }
+    }
+    for a in answers {
+        let source = root.kids[part_at(root, mut z, .None) ?? root.kids.len() - 1].clone()
+        if a.id is .Some(f) {
+            let t = read_time(mut z, f, f.value) ?? continue
+            source = if part_at(root, mut z, .Some(t.utc)) is .Some(i) { root.kids[i].clone() } else { occurrence(source, mut z, f) }
+        }
+        source.kids = []
+        source.fields.retain { f => among(f.name, ["UID", "SEQUENCE", "DTSTART", "DTEND", "DUE", "DURATION", "RECURRENCE-ID", "RRULE", "SUMMARY", "ORGANIZER"]) || f.name == "ATTENDEE" && is_at(ctx, from, f.value) }
+        if !attends(ctx, from, source) { source.fields.push(Field { name: "ATTENDEE", params: "", value: address_of(ctx, from) }) }
+        for f in mut source.fields {
+            if f.name == "ATTENDEE" { set_param(mut f, "PARTSTAT", .Some(a.partstat.clone())) }
+            for n in ["SCHEDULE-STATUS", "SCHEDULE-AGENT", "RSVP"] {
+                if f.name == "ATTENDEE" || f.name == "ORGANIZER" { set_param(mut f, n, .None) }
+            }
+        }
+        source.fields.push(Field { name: "REQUEST-STATUS", params: "", value: "2.0;Success" })
+        m.kids.push(source)
+    }
+    m = message(ctx, m, "REPLY")
+    let .Some(organizer) = person_at(ctx, o.value) else {
+        return if Calendars.send(from, o.value, m.to_ics()) { "1.1" } else { "3.7" }
+    }
+    answered(ctx, organizer, from, m) catch { Refused { .. } => return "5.1" }
+    "1.2"
+}
+
+/// Works an attendee's reply into the organizer's event, and tells the others.
+priv fn answered(ctx: Context, organizer: Person, from: Person, m: Component) needs { Calendars } fails { Refused } {
+    let .Some(id) = identity(m) else { fail Refused {} }
+    // Deleted in the meantime: there is nothing to answer any more (§4.2).
+    let .Some(found) = find_uid(organizer.id, id.uid) else { return }
+    if !(role_of(ctx, organizer, found.root) is .Organizer) { fail Refused {} }
+    let root = found.root.clone()
+    let z = zones_of(root, "")
+    let zm = zones_of(m, "")
+    for c in m.kids {
+        if c.kind == "VTIMEZONE" { continue }
+        let at = part_at(root, mut z, id_of(mut zm, c))
+        if at.is_none() {
+            let i = part_at(root, mut z, .None) ?? continue
+            if !attends(ctx, from, root.kids[i]) { continue }
+            for f in c.fields {
+                if f.name != "RECURRENCE-ID" { continue }
+                at = .Some(root.kids.len())
+                root.kids.push(occurrence(root.kids[i], mut z, f))
+                break
+            }
+        }
+        let i = at ?? continue
+        for f in mut root.kids[i].fields {
+            if f.name != "ATTENDEE" || !is_at(ctx, from, f.value) { continue }
+            set_param(mut f, "PARTSTAT", .Some(part_for(ctx, from, c)))
+            set_param(mut f, "SCHEDULE-STATUS", .Some("2.0"))
+        }
+    }
+    Calendars.save(organizer.id, found.calendar, Event { name: found.name.clone(), ics: root.to_ics() })?
+    for a in invited(ctx, root) {
+        let .Some(p) = person_at(ctx, a.value) else { continue }
+        if p.id == organizer.id || p.id == from.id || !by_server(a) { continue }
+        if invitation(ctx, root, a.value) is .Some(view) {
+            // Their copy goes out of date if this fails, but the answer itself has arrived.
+            let _ = try receive(ctx, p, message(ctx, view, "REQUEST"), false)
+        }
+    }
+    notify(organizer, m)?
+}
+
+/// Tells the others that `owner` deleted the event. `answer` is off when they asked for silence.
+priv fn unschedule(ctx: Context, owner: Person, root: Component, answer: bool) needs { Calendars } {
+    match role_of(ctx, owner, root) {
+        .Organizer => {
+            for a in invited(ctx, root) {
+                if is_at(ctx, owner, a.value) || !by_server(a) { continue }
+                if invitation(ctx, root, a.value) is .Some(m) { let _ = transmit(ctx, owner, a.value, message(ctx, m, "CANCEL")) }
+            }
+        },
+        .Attendee => {
+            if !answer || !by_server(organizer_of(root) ?? return) { return }
+            let answers: Vec<Answer> = []
+            for c in root.kids {
+                if !attends(ctx, owner, c) || part_for(ctx, owner, c) == "DECLINED" || c.get("STATUS") == .Some("CANCELLED") { continue }
+                let id: Option<Field> = .None
+                for f in c.fields {
+                    if f.name == "RECURRENCE-ID" { id = .Some(f.clone()) }
+                }
+                answers.push(Answer { id, partstat: "DECLINED" })
+            }
+            if !answers.is_empty() { let _ = reply(ctx, owner, root, answers) }
+        },
+        .Nobody => {},
+    }
+}
+
+/// When someone is busy, over all their calendars that count. `.None` when that's too much to work out.
+priv fn busy_times(p: Person, r: Range, except: str) -> Option<Vec<Busy>> needs { Calendars } {
+    let out: Vec<Busy> = []
+    for c in Calendars.calendars(p.id) {
+        if c.transparent || c.id == INBOX { continue }
+        for e in Calendars.events(p.id, c.id) {
+            let root = parse_ics(e.ics) catch { std.Malformed { .. } => continue }
+            if !except.is_empty() && e.ics.contains(except) && uid_of(e) == except { continue }
+            let z = zones_of(root, c.timezone)
+            out.append_copy(busy_of(root, mut z, r, p.emails) ?? return .None)
+        }
+    }
+    .Some(out)
+}
+
+/// `POST` to the outbox: asks when people are busy (§5).
+priv fn ask_busy(ctx: Context, req: Request) -> Response needs { Calendars } fails { Stop } {
+    let root = parse_ics(req.body) catch { std.Malformed { .. } => fail broken(400, "C:valid-calendar-data", "") }
+    let wrong = broken(400, "C:valid-scheduling-message", "")
+    let ask = Component { kind: "", fields: [], kids: [] }
+    for c in root.kids {
+        if c.kind == "VFREEBUSY" { ask = c.clone() }
+    }
+    if std.text.upper(root.get("METHOD") ?? "") != "REQUEST" || ask.kind.is_empty() { fail wrong }
+    let o = organizer_of(root) ?? fail wrong
+    if !is_at(ctx, me(ctx), o.value) { fail broken(403, "C:valid-organizer", "") }
+    let z = zones_of(root, "")
+    let from = (time_of(mut z, ask, "DTSTART") ?? fail wrong).utc
+    let to = (time_of(mut z, ask, "DTEND") ?? fail wrong).utc
+    if to <= from { fail wrong }
+    let r = Range { from, to }
+    let out = "<C:schedule-response$OPEN"
+    for a in invited(ctx, root) {
+        let status = "3.7;Invalid Calendar User"
+        let data: str = ""
+        if person_at(ctx, a.value) is .Some(p) {
+            // Someone moving a meeting isn't kept from it by the meeting itself.
+            if busy_times(p, r, ask.get("X-CALENDARSERVER-MASK-UID") ?? "") is .Some(busy) {
+                let extra: Vec<Field> = [o.clone(), a.clone()]
+                for f in ask.fields {
+                    if f.name == "UID" { extra.push(f.clone()) }
+                }
+                let file = Component { kind: "VCALENDAR", fields: [Field { name: "VERSION", params: "", value: "2.0" }, Field { name: "PRODID", params: "", value: PRODUCT }, Field { name: "METHOD", params: "", value: "REPLY" }], kids: [free_busy(r, ctx.now, busy, extra)] }
+                status = "2.0;Success"
+                data = file.to_ics()
+            } else {
+                status = "5.1;Service unavailable"
+            }
+        }
+        out.push("<C:response><C:recipient><D:href>${escaped(a.value)}</D:href></C:recipient><C:request-status>$status</C:request-status>")
+        if !data.is_empty() { push_element(mut out, "C:calendar-data", escaped(data)) }
+        out.push("</C:response>")
+    }
+    out.push("</C:schedule-response>")
+    xml_response(200, out)
+}

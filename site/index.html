@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NAME: your table is now a calendar</title>
+<meta name="description" content="Write five JavaScript functions and your rows show up in Apple Calendar. When someone drags an event, your row changes.">
+<meta property="og:title" content="NAME: your table is now a calendar">
+<meta property="og:description" content="A CalDAV server for JavaScript. Write five functions and your rows show up in Apple Calendar.">
+<meta property="og:image" content="https://hemocal.mastermakrela.com/preview.png">
+<meta property="og:url" content="https://hemocal.mastermakrela.com">
+<meta name="twitter:card" content="summary_large_image">
+<style>
+/* FONTS */
+:root {
+  color-scheme: light;
+  --ink: #15171c; --soft: #555b66; --line: #d9dce2; --wash: #f3f4f7;
+  --c0: #f2b705; --c1: #2862f5; --c2: #cf4119; --c3: #0b7f55; --c4: #7a3ff2; --c5: #c2247a; --c6: #0a7688;
+  --side: clamp(1rem, 4vw, 3.5rem);
+}
+* { box-sizing: border-box; margin: 0; }
+body { background: #fff; color: var(--ink); font: 1.125rem/1.5 "Sofia Sans", system-ui, sans-serif; overflow-wrap: break-word; }
+main, footer, header { max-width: 90rem; margin-inline: auto; padding-inline: var(--side); }
+h1, h2 { font-family: "Sofia Sans Condensed", "Avenir Next Condensed", sans-serif; font-weight: 800; letter-spacing: -.012em; text-wrap: balance; }
+h1 { font-size: clamp(2.9rem, 1.6rem + 4.2vw, 5.4rem); line-height: .96; }
+h2 { font-size: clamp(2.2rem, 1.5rem + 2.4vw, 3.6rem); line-height: 1; }
+p { text-wrap: pretty; }
+button, select { font: inherit; color: inherit; }
+button { cursor: pointer; }
+a { color: inherit; text-underline-offset: .2em; }
+:focus-visible { outline: 3px solid var(--ink); outline-offset: 2px; }
+code, pre { font-family: "Sometype Mono", ui-monospace, monospace; }
+.hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+header { padding-block: 1.4rem 0; font: 800 1.5rem/1 "Sofia Sans Condensed", sans-serif; display: flex; justify-content: space-between; align-items: baseline; }
+header a { font: 1.125rem/1 "Sofia Sans", sans-serif; color: inherit; text-underline-offset: .25em; }
+
+/* The table, the calendar, and the ribbons between them. */
+.stage { position: relative; display: grid; grid-template-columns: minmax(25rem, 31rem) minmax(5rem, 1fr) minmax(29rem, 38rem); grid-template-rows: auto auto 1fr; padding-block: 2.4rem 1.5rem; }
+.intro { grid-area: 1 / 1 / 2 / 3; }
+.intro p { margin-top: 1.1rem; max-width: 27em; font-size: 1.25rem; line-height: 1.45; color: var(--soft); }
+.intro .go { margin-top: .5rem; color: var(--ink); font-weight: 700; }
+.ribbons { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.ribbons path { opacity: .2; }
+.table { grid-area: 2 / 1; margin-top: 2.2rem; position: relative; display: grid; gap: 6px; align-content: start; }
+.cols, .row { display: grid; grid-template-columns: 3.6rem 1fr 8.4rem 5.2rem; align-items: center; padding-inline: 1rem .5rem; }
+.cols { color: var(--soft); font-size: 1rem; }
+.cols span:nth-child(n + 3) { padding-left: .3rem; }
+.row { background: var(--c); color: var(--on); min-height: 3.1rem; }
+.row b { font-weight: 700; }
+.row .id { font-variant-numeric: tabular-nums; opacity: .85; overflow: hidden; }
+.row select { appearance: none; background: none; border: 0; margin-inline: .3rem; padding: .3rem 0 .1rem; cursor: pointer; font-variant-numeric: tabular-nums; border-bottom: 1px dotted; border-radius: 0; }
+.row select:hover { background: #0002; }
+.row select:focus-visible { outline-color: currentColor; outline-offset: -2px; }
+.row option { color: #000; }
+.add { justify-self: start; margin-top: .3rem; background: none; border: 0; padding: .5rem 1rem; color: var(--soft); text-decoration: underline; text-underline-offset: .2em; }
+.add[disabled] { visibility: hidden; }
+
+.tag { display: none; }
+.week { grid-area: 1 / 3 / 3 / 4; display: grid; grid-template-rows: auto 1fr; position: relative; }
+.days { display: grid; grid-template-columns: repeat(5, 1fr); }
+.days span { padding: 0 0 .7rem .5rem; color: var(--soft); }
+.days b { color: var(--ink); font-size: 1.5rem; margin-left: .3rem; }
+.week { align-content: start; }
+.grid { position: relative; height: 35rem; background: repeating-linear-gradient(90deg, var(--line) 0 1px, transparent 1px 20%); border-right: 1px solid var(--line); cursor: copy; }
+.ev { position: absolute; left: 0; top: 0; background: var(--c); color: var(--on); border-radius: 4px; }
+.ev.held { z-index: 2; box-shadow: 0 10px 28px #15171c40; }
+.ev .grip { position: absolute; inset: 0; width: 100%; background: none; border: 0; border-radius: 4px; padding: .5rem .6rem; text-align: left; line-height: 1.25; display: flex; flex-direction: column; align-items: start; overflow: hidden; cursor: grab; touch-action: none; -webkit-user-select: none; user-select: none; }
+.ev.held .grip { cursor: grabbing; }
+.ev .grip b { font-size: 1.1rem; }
+.ev .grip span { font-size: .95rem; white-space: nowrap; }
+.ev .drop { position: absolute; right: .1rem; bottom: .1rem; width: 1.9rem; height: 1.9rem; background: none; border: 0; border-radius: 4px; font-size: 1.25rem; line-height: 1; opacity: .75; }
+.ev .drop:hover { opacity: 1; background: #0002; }
+
+.said { margin-top: 1.4rem; min-height: 7.4rem; }
+.said h3 { font-size: 1rem; font-weight: 400; color: var(--soft); }
+.said.code { grid-area: 3 / 1; }
+.said.phone { grid-area: 3 / 3; }
+.said p { font-size: 1.3rem; line-height: 1.4; margin-top: .15rem; }
+.said code { display: block; margin-top: .35rem; font-size: .95rem; line-height: 1.55; white-space: pre-wrap; }
+details { margin-top: .5rem; color: var(--soft); font-size: 1rem; }
+summary { cursor: pointer; width: fit-content; }
+details pre { margin-top: .5rem; background: var(--wash); color: var(--ink); padding: .9rem 1rem; font-size: .8rem; line-height: 1.5; max-height: 18rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .ribbons { animation: draw .9s cubic-bezier(.3, 0, .1, 1) both; }
+  @keyframes draw { from { clip-path: inset(0 100% 0 0); } to { clip-path: inset(0); } }
+  .said p, .said code { animation: heard .3s ease-out; }
+  @keyframes heard { from { opacity: 0; } }
+}
+
+section { padding-block: clamp(3.5rem, 8vw, 7rem) 0; }
+section > p { margin-top: 1rem; max-width: 36em; font-size: 1.25rem; color: var(--soft); }
+
+/* What the phone asks, and the function that answers. */
+.pairs { position: relative; display: grid; grid-template-columns: minmax(15rem, 20rem) minmax(4rem, 11rem) minmax(0, 1fr); row-gap: 10px; margin-top: 2.6rem; }
+.pairs > * { position: relative; }
+.pairs > svg { position: absolute; }
+.ask { grid-column: 1; align-self: center; background: var(--c); color: var(--on); padding: .8rem 1rem; font-size: 1.2rem; line-height: 1.3; }
+.code { min-width: 0; }
+.pairs pre { grid-column: 3; padding: .85rem 1.2rem; font-size: .95rem; line-height: 1.6; overflow-x: auto; }
+.pairs pre.fn { background: color-mix(in srgb, var(--c) 20%, #fff); }
+.pairs pre b { font-weight: 700; }
+.copy { justify-self: start; grid-column: 3; margin-top: .8rem; background: var(--ink); color: #fff; border: 0; border-radius: 4px; padding: .65rem 1.1rem; }
+.copy:hover { background: #000; }
+
+.two { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr)); gap: 2.5rem clamp(2rem, 6vw, 6rem); margin-top: 2.6rem; }
+h3 { font-size: 1.25rem; font-weight: 700; }
+.two ul { list-style: none; padding: 0; margin-top: .6rem; }
+.two li { padding-block: .7rem; border-top: 1px solid var(--line); }
+.two li > code { font-size: 1rem; font-weight: 700; }
+.two li:has(> code) { display: grid; grid-template-columns: 9.5rem 1fr; gap: 1rem; align-items: baseline; }
+.two p { margin-top: .8rem; color: var(--soft); }
+
+.runs { margin-top: 2.6rem; }
+.runs div { display: grid; grid-template-columns: 14rem minmax(0, 1fr); gap: .2rem 2rem; align-items: baseline; padding-block: .85rem; border-top: 1px solid var(--line); }
+.runs dt { font-weight: 700; }
+.runs dd { margin: 0; overflow-x: auto; }
+.runs code { font-size: .95rem; white-space: pre; }
+
+.last { display: grid; gap: 1.4rem; justify-items: start; }
+.last > p { margin-top: 0; }
+.install { font-size: clamp(1.05rem, .8rem + 1.4vw, 1.6rem); background: var(--c0); padding: 1rem 1.3rem; max-width: 100%; overflow-x: auto; }
+footer { padding-block: clamp(3.5rem, 8vw, 7rem) 2.5rem; color: var(--soft); font-size: 1rem; }
+
+/* Too narrow for side by side: rows become columns and the ribbons run down. */
+@media (max-width: 74rem) {
+  .stage { display: block; padding-top: 1.6rem; }
+  .table { grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 4px; margin-top: .4rem; }
+  .cols { display: none; }
+  .row { display: flex; flex-direction: column; align-items: start; padding: .5rem .3rem .5rem .45rem; font-size: 1rem; line-height: 1.3; }
+  .row .id { display: none; }
+  .row > span { display: flex; flex-direction: column; align-items: start; }
+  .row select { margin: 0; padding: .15rem 0 .05rem; }
+  .add { position: absolute; right: 0; bottom: 100%; margin: 0 0 .4rem; padding: 0; }
+  .tag { display: block; width: fit-content; margin-top: 1.6rem; color: var(--soft); }
+  .week .tag { position: relative; margin: 0 0 .5rem; padding-right: .6rem; background: #fff; }
+  .week { margin-top: 6rem; }
+  .grid { height: 30rem; }
+  .days span { padding-left: .3rem; font-size: 1rem; line-height: 1.15; }
+  .days b { display: block; margin: 0; }
+  .ev .grip { padding: .35rem .4rem; }
+  .said { min-height: 0; }
+  @media (prefers-reduced-motion: no-preference) {
+    @keyframes draw { from { clip-path: inset(0 0 100% 0); } to { clip-path: inset(0); } }
+  }
+  .pairs { grid-template-columns: minmax(0, 1fr); row-gap: 0; }
+  .pairs > * { grid-column: 1 !important; }
+  .pairs svg { display: none; }
+  .ask { justify-self: start; margin-top: 1rem; }
+  .pairs pre { padding-inline: 1rem; font-size: .85rem; }
+  .runs div { grid-template-columns: minmax(0, 1fr); }
+}
+</style>
+</head>
+<body>
+<header>NAME <a href="https://github.com/mastermakrela/hemocal">GitHub</a></header>
+<main>
+  <div class="stage" id="stage">
+    <svg class="ribbons" id="ribbons" aria-hidden="true"></svg>
+    <div class="intro">
+      <h1>Your table is<br>now a calendar.</h1>
+      <p>A CalDAV server for JavaScript. Write five functions: your rows show up in Apple Calendar, and when someone drags an event, your row changes.</p>
+      <p class="go">Go on, move a shift.</p>
+    </div>
+    <div class="tag" aria-hidden="true">Your table</div>
+    <div class="table" id="table" role="group" aria-label="The table in your database">
+      <div class="cols" aria-hidden="true"><span>id</span><span>who</span><span>starts_at</span><span>ends_at</span></div>
+      <button class="add" id="add" type="button">Add a row</button>
+    </div>
+    <div class="week" role="group" aria-label="The calendar on someone’s phone">
+      <div class="tag" aria-hidden="true">Their calendar</div>
+      <div class="days" id="days"></div>
+      <div class="grid" id="grid"></div>
+    </div>
+    <div class="said code"><h3>What your code heard</h3><code id="heard"></code></div>
+    <div class="said phone"><h3>What the calendar app said</h3><p id="said" aria-live="polite"></p>
+      <details><summary>How it really said that</summary><pre id="raw" tabindex="0"></pre></details></div>
+  </div>
+
+  <section>
+    <h2>It asks. You answer.</h2>
+    <p>Calendar apps speak CalDAV, which is XML inside HTTP inside a stack of standards. NAME speaks it for you and turns it into five plain questions.</p>
+    <div class="pairs" id="pairs">
+      <svg class="ribbons" id="threads" aria-hidden="true"></svg>
+      <pre>import { caldav } from "NAME";
+
+const server = caldav({</pre>
+      <div class="ask" style="--c:var(--c0);--on:#241a00">This is the café. Here’s my password.</div>
+      <pre class="fn" style="--c:var(--c0)">  <b>login</b>: (user, password) => check(user, password),</pre>
+      <div class="ask" style="--c:var(--c1);--on:#fff">Which calendars do I have?</div>
+      <pre class="fn" style="--c:var(--c1)">  <b>calendars</b>: (user) => [{ id: "shifts", name: "Shifts" }],</pre>
+      <div class="ask" style="--c:var(--c2);--on:#fff">What’s in Shifts?</div>
+      <pre class="fn" style="--c:var(--c2)">  <b>events</b>: (user, calendar) =>
+    sql`SELECT id, who AS title, starts_at AS start, ends_at AS "end" FROM shifts`,</pre>
+      <div class="ask" style="--c:var(--c3);--on:#fff">Mira starts at ten now.</div>
+      <pre class="fn" style="--c:var(--c3)">  <b>save</b>: (user, calendar, { id, title, start, end, repeats }) =>
+    !repeats && sql`INSERT INTO shifts VALUES (${id}, ${title}, ${start}, ${end})
+        ON CONFLICT (id) DO UPDATE
+        SET who = ${title}, starts_at = ${start}, ends_at = ${end}`,</pre>
+      <div class="ask" style="--c:var(--c4);--on:#fff">Ada’s shift is off.</div>
+      <pre class="fn" style="--c:var(--c4)">  <b>delete</b>: (user, calendar, id) => sql`DELETE FROM shifts WHERE id = ${id}`,</pre>
+      <pre>});</pre>
+      <button class="copy" id="copy" type="button">Copy the code</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>What you never have to hear about</h2>
+    <div class="two">
+      <div>
+        <h3>Handled with the five</h3>
+        <ul>
+          <li>Two people changing the same event. If yours is out of date, your app is told instead of overwriting theirs.</li>
+          <li>Time zones, daylight saving and whole days.</li>
+          <li>“Only what’s on between Monday and Friday, please.”</li>
+          <li>Reminders lists, which are calendars in disguise.</li>
+          <li>Apps finding your server from just its address.</li>
+        </ul>
+        <p>Your columns keep what they have room for. Repeats, alerts and guests arrive in <code>event.ics</code>. Store that too and return it, and “every second Tuesday until June, except the 5th” works as well.</p>
+      </div>
+      <div>
+        <h3>One more function each</h3>
+        <ul>
+          <li><code>changes</code><span>Phones fetch only what’s new. Give each calendar a <code>version</code> for it.</span></li>
+          <li><code>saveCalendar</code><span>People add, rename and recolour calendars themselves.</span></li>
+          <li><code>people</code><span>With <code>saveCalendar</code> and <code>event.ics</code>, they share calendars, invite each other, and see when somebody is busy.</span></li>
+          <li><code>send</code><span>Invitations reach everybody else too, for example by email.</span></li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Runs where your code runs</h2>
+    <p>You get a function from <code>Request</code> to <code>Response</code>. Yours can be async.</p>
+    <dl class="runs">
+      <div><dt>Cloudflare Workers</dt><dd><code>export default { fetch: server };</code></dd></div>
+      <div><dt>Bun</dt><dd><code>Bun.serve({ fetch: server });</code></dd></div>
+      <div><dt>Deno</dt><dd><code>Deno.serve(server);</code></dd></div>
+      <div><dt>SvelteKit</dt><dd><code>// src/routes/caldav/[...path]/+server.js, and { base: "/caldav" } as the second argument of caldav()
+export const trailingSlash = "ignore";
+export const fallback = ({ request }) => server(request);</code></dd></div>
+      <div><dt>This page</dt><dd>The calendar above talks to the same library, in your browser.</dd></div>
+    </dl>
+  </section>
+
+  <section class="last">
+    <h2>Put it on somebody’s phone</h2>
+    <a class="install" href="https://github.com/mastermakrela/hemocal/tree/main/js">Get it on GitHub</a>
+    <p>It isn’t on npm yet, so for now you build the package yourself.</p>
+    <p>On an iPhone, the account goes in under Settings, Apps, Calendar, Calendar Accounts. It needs your server’s https address and a login. There’s no app to install: the calendar is already there.</p>
+  </section>
+</main>
+<footer>Written in <a href="https://blood-lang.org">Blood</a> and compiled to WebAssembly: SIZE KB zipped, without dependencies. Not affiliated with Apple.</footer>
+<script type="module">/* SCRIPT */</script>
+</body>
+</html>

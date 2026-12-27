@@ -1,0 +1,122 @@
+/// The part you write: a `layer` for [[Calendars]]. [[handle]] turns CalDAV requests into calls to it.
+namespace caldav
+
+/// One calendar or list of reminders. `id` is its URL segment and never changes.
+@derive(Eq, Show, std.Json)
+pub struct Calendar {
+    pub id: str
+    pub name: str
+    /// What it holds: `VEVENT` for events, `VTODO` for reminders, `VJOURNAL` for notes.
+    /// Apple's apps want events and reminders in separate calendars.
+    pub components: Vec<str> = ["VEVENT"]
+    /// `#RRGGBB` or `#RRGGBBAA`; empty lets the client choose.
+    pub color: str = ""
+    pub description: str = ""
+    /// The position Apple Calendar gave it in its sidebar.
+    pub order: str = ""
+    /// A `VTIMEZONE` file set by the client, for events without a time zone.
+    pub timezone: str = ""
+    pub read_only: bool = false
+    /// Its events don't make the owner look busy.
+    pub transparent: bool = false
+    /// Who else sees it. The library keeps this up to date through `save_calendar`.
+    pub shares: Vec<Share> = []
+    /// Changes whenever an event in the calendar does. Empty makes the library hash all events on
+    /// every poll, which is fine for small calendars.
+    pub version: str = ""
+}
+
+/// Another person's access to a [[Calendar]], and what they call it.
+@derive(Eq, Show, std.Json)
+pub struct Share {
+    pub user: str
+    pub write: bool = false
+    pub name: str = ""
+    pub color: str = ""
+    pub description: str = ""
+    pub order: str = ""
+    pub transparent: bool = true
+}
+
+/// Someone who can sign in, invite others and be invited.
+@derive(Eq, Show, std.Json)
+pub struct Person {
+    /// The user name they sign in with.
+    pub id: str
+    pub name: str
+    /// Invitations find them by these. The first one is used when they invite somebody.
+    pub emails: Vec<str> = []
+    /// `INDIVIDUAL`, `GROUP`, `RESOURCE` or `ROOM`.
+    pub kind: str = "INDIVIDUAL"
+}
+
+/// A calendar in someone else's list.
+@derive(Eq, Show)
+pub struct Shared {
+    pub owner: str
+    pub calendar: Calendar
+}
+
+/// One event or reminder: `name` is its URL segment (`4F2A.ics`), `ics` its iCalendar file. Return
+/// `ics` byte for byte the same until the event changes, because its ETag is a hash of it.
+@derive(Eq, Show, std.Json)
+pub struct Event {
+    pub name: str
+    pub ics: str
+}
+
+/// Event names that changed since an earlier [[Calendar]] `version`.
+@derive(Eq, Show, std.Json)
+pub struct Changes {
+    pub changed: Vec<str>
+    pub removed: Vec<str>
+}
+
+/// Your layer does not allow this change; the client gets `403 Forbidden`.
+@derive(Copy, Eq, Show)
+pub struct Refused {}
+
+/// Your calendars. The first five operations are enough for a working server; the rest have defaults.
+/// `user` is always the calendar's owner. The library has already checked that whoever is signed in
+/// may do this, so with `people` it can be someone else than the name `login` accepted.
+pub service Calendars {
+    fn login(user: str, password: str) -> bool
+    /// The user's own calendars, without those others share with them.
+    fn calendars(user: str) -> Vec<Calendar>
+    fn events(user: str, calendar: str) -> Vec<Event>
+    /// Creates the event or replaces the one with the same `name`.
+    fn save(user: str, calendar: str, event: Event) fails { Refused }
+    fn delete(user: str, calendar: str, name: str) fails { Refused }
+
+    /// Override it when one event is cheaper to find than all of them.
+    fn event(user: str, calendar: str, name: str) -> Option<Event> {
+        for e in Calendars.events(user, calendar) {
+            if e.name == name { return .Some(e.clone()) }
+        }
+        .None
+    }
+    /// What changed after `version`, or `.None` if you can't tell: the client then reloads the calendar.
+    fn changes(_user: str, _calendar: str, _version: str) -> Option<Changes> { .None }
+    /// Creates a calendar, or updates the one with the same `id` (renamed, recolored, shared).
+    fn save_calendar(_user: str, _calendar: Calendar) fails { Refused } { fail Refused {} }
+    fn delete_calendar(_user: str, _calendar: str) fails { Refused } { fail Refused {} }
+
+    /// Everyone on this server. Returning them turns on sharing and invitations between them, which
+    /// need `save_calendar`: each person gets a calendar with the id `inbox` for their invitations.
+    /// People can find each other by name and email.
+    fn people() -> Vec<Person> { [] }
+    /// The calendars others share with `user`. Override it when that's cheaper than looking at all.
+    fn shared(user: str) -> Vec<Shared> {
+        let out: Vec<Shared> = []
+        for p in Calendars.people() {
+            if p.id == user { continue }
+            for c in Calendars.calendars(p.id) {
+                if c.shares.any({ s => s.user == user }) { out.push(Shared { owner: p.id.clone(), calendar: c.clone() }) }
+            }
+        }
+        out
+    }
+    /// Sends `ics`, an invitation, reply or cancellation, to someone who isn't in `people`, for
+    /// example by email. Return whether it's on its way.
+    fn send(_from: Person, _to: str, _ics: str) -> bool { false }
+}

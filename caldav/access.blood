@@ -1,0 +1,247 @@
+/// Who may do what: every request reaches calendars through [[find_place]] and nothing else.
+namespace caldav
+
+/// Who is asking, and where the server is mounted.
+priv struct Context {
+    user: str
+    base: str
+    /// Unix seconds.
+    now: i64
+    people: Vec<Person>
+}
+
+/// Sharing and invitations only exist between people the layer knows.
+priv fn social(ctx: Context) -> bool { !ctx.people.is_empty() }
+
+priv fn person_of(ctx: Context, id: str) -> Option<Person> {
+    for p in ctx.people {
+        if p.id == id { return .Some(p.clone()) }
+    }
+    if id == ctx.user { return .Some(Person { id: id.clone(), name: id.clone() }) }
+    .None
+}
+
+priv fn me(ctx: Context) -> Person { person_of(ctx, ctx.user) ?? Person { id: ctx.user.clone(), name: "" } }
+
+/// The person behind `mailto:…`, a plain email address or a principal URL.
+priv fn person_at(ctx: Context, address: str) -> Option<Person> {
+    let a = address.trim().clone()
+    for p in ctx.people {
+        if is_person(a, p.emails) || is_person("mailto:$a", p.emails) || a == home_href(ctx, p.id) { return .Some(p.clone()) }
+    }
+    if path_in(ctx, a) is .Some(at) {
+        if at.len() == 1 { return person_of(ctx, at[0]) }
+    }
+    .None
+}
+
+priv const INBOX: str = "inbox"
+priv const OUTBOX: str = "outbox"
+
+/// A calendar as the person asking sees it.
+priv struct Place {
+    owner: str
+    /// With the name and color this person gave it.
+    calendar: Calendar
+    href: str
+    mine: bool
+    write: bool
+}
+
+priv fn own_place(ctx: Context, c: Calendar) -> Place {
+    Place { owner: ctx.user.clone(), calendar: c.clone(), href: calendar_href(ctx, ctx.user, c.id), mine: true, write: !c.read_only }
+}
+
+/// `.None` unless the calendar really is shared with the person asking, whatever the layer said.
+priv fn shared_place(ctx: Context, s: Shared, href: str) -> Option<Place> {
+    for share in s.calendar.shares {
+        if share.user != ctx.user { continue }
+        let c = s.calendar.clone()
+        if !share.name.is_empty() { c.name = share.name.clone() }
+        if !share.color.is_empty() { c.color = share.color.clone() }
+        if !share.description.is_empty() { c.description = share.description.clone() }
+        c.order = share.order.clone()
+        c.transparent = share.transparent
+        return .Some(Place { owner: s.owner.clone(), write: share.write && !c.read_only, calendar: c, href: href.clone(), mine: false })
+    }
+    .None
+}
+
+/// The name of someone else's calendar in the person's own list.
+priv fn alias(s: Shared) -> str { "${s.owner}~${s.calendar.id}" }
+
+/// Everything in the person's list: their own calendars, then those shared with them.
+priv fn places(ctx: Context) -> Vec<Place> needs { Calendars } {
+    let out: Vec<Place> = []
+    for c in Calendars.calendars(ctx.user) {
+        if !(social(ctx) && c.id == INBOX) { out.push(own_place(ctx, c)) }
+    }
+    if social(ctx) {
+        for s in Calendars.shared(ctx.user) {
+            if shared_place(ctx, s, calendar_href(ctx, ctx.user, alias(s))) is .Some(p) { out.push(p) }
+        }
+    }
+    out
+}
+
+/// The calendar at `/{owner}/{id}/`. Someone else's is found at their URL too once they share it.
+priv fn find_place(ctx: Context, owner: str, id: str) -> Option<Place> needs { Calendars } {
+    if owner == ctx.user {
+        for p in places(ctx) {
+            if p.href == calendar_href(ctx, owner, id) { return .Some(p.clone()) }
+        }
+    } else if social(ctx) {
+        for s in Calendars.shared(ctx.user) {
+            if s.owner == owner && s.calendar.id == id { return shared_place(ctx, s, calendar_href(ctx, owner, id)) }
+        }
+    }
+    .None
+}
+
+priv fn need_place(ctx: Context, at: Vec<str>) -> Place needs { Calendars } fails { Stop } {
+    let .Some(p) = find_place(ctx, at[0], at[1]) else {
+        if at[0] == ctx.user { fail stop(404, "No such calendar") }
+        // The same answer whether it exists or not.
+        fail stop(403, "Not your calendar")
+    }
+    p
+}
+
+priv fn need_write(p: Place, href: str) fails { Stop } {
+    if !p.write { fail broken(403, "D:need-privileges", "<D:resource><D:href>${escaped(href)}</D:href><D:privilege><D:write-content/></D:privilege></D:resource>") }
+}
+
+priv fn need_mine(p: Place) fails { Stop } {
+    if !p.mine { fail broken(403, "D:need-privileges", "<D:resource><D:href>${escaped(p.href)}</D:href><D:privilege><D:write-acl/></D:privilege></D:resource>") }
+}
+
+// shortcut: people a calendar is shared with don't get their own alarms and free/busy setting per
+// event, theirs are dropped on save. Store them per person when someone misses them.
+/// The event without what belongs to the owner alone: alarms, and whether it blocks time.
+priv fn seen(p: Place, e: Event) -> Event {
+    if p.mine || !(e.ics.contains("VALARM") || e.ics.contains("TRANSP")) { return e.clone() }
+    let root = parse_ics(e.ics) catch { std.Malformed { .. } => return e.clone() }
+    for c in mut root.kids {
+        c.kids.retain { k => k.kind != "VALARM" }
+        c.fields.retain { f => f.name != "TRANSP" }
+    }
+    Event { name: e.name.clone(), ics: root.to_ics() }
+}
+
+/// `new` with the alarms and TRANSP of the same occurrence in `old`.
+priv fn keep_private(mut new: Component, old: Component) {
+    for c in mut new.kids {
+        c.kids.retain { k => k.kind != "VALARM" }
+        c.fields.retain { f => f.name != "TRANSP" }
+        for o in old.kids {
+            if o.kind != c.kind || o.kind == "VTIMEZONE" || o.get("RECURRENCE-ID") != c.get("RECURRENCE-ID") { continue }
+            for f in o.fields {
+                if f.name == "TRANSP" { c.fields.push(f.clone()) }
+            }
+            for k in o.kids {
+                if k.kind == "VALARM" { c.kids.push(k.clone()) }
+            }
+        }
+    }
+}
+
+priv fn events_in(p: Place) -> Vec<Event> needs { Calendars } {
+    let list = Calendars.events(p.owner, p.calendar.id)
+    if p.mine { return list }
+    let out: Vec<Event> = []
+    for e in list { out.push(seen(p, e)) }
+    out
+}
+
+priv fn event_in(p: Place, name: str) -> Option<Event> needs { Calendars } {
+    let e = Calendars.event(p.owner, p.calendar.id, name) ?? return .None
+    .Some(seen(p, e))
+}
+
+/// Stores what the person changed about the calendar: for someone else's, only their own view of it.
+priv fn save_place(ctx: Context, p: Place) needs { Calendars } fails { Refused } {
+    if p.mine { return Calendars.save_calendar(p.owner, p.calendar)? }
+    for c in Calendars.calendars(p.owner) {
+        if c.id != p.calendar.id { continue }
+        let kept = c.clone()
+        for s in mut kept.shares {
+            if s.user != ctx.user { continue }
+            s.name = p.calendar.name.clone()
+            s.color = p.calendar.color.clone()
+            s.description = p.calendar.description.clone()
+            s.order = p.calendar.order.clone()
+            s.transparent = p.calendar.transparent
+        }
+        return Calendars.save_calendar(p.owner, kept)?
+    }
+    fail Refused {}
+}
+
+/// Gives `person` access, or takes it away when `write` is `.None`.
+priv fn set_share(mut c: Calendar, person: str, write: Option<bool>) {
+    if write is .Some(w) {
+        for s in mut c.shares {
+            if s.user == person {
+                s.write = w
+                return
+            }
+        }
+        c.shares.push(Share { user: person.clone(), write: w })
+    } else {
+        c.shares.retain { s => s.user != person }
+    }
+}
+
+/// Apple's sharing: `POST` of a `share` to a calendar.
+priv fn share(ctx: Context, p: Place, root: Node) -> Response needs { Calendars } fails { Stop } {
+    need_mine(p)?
+    let c = p.calendar.clone()
+    for change in root.kids {
+        let .Some(link) = kid(change, "D:href") else { continue }
+        let who = person_at(ctx, link.text)
+        if change.name == "S:remove" {
+            if who is .Some(person) { set_share(mut c, person.id, .None) }
+            continue
+        }
+        if change.name != "S:set" { continue }
+        // No calendar can appear in the list of someone without an account.
+        let .Some(person) = who else { fail stop(403, "Nobody here has the address ${link.text.trim()}") }
+        if person.id == ctx.user { fail stop(403, "This calendar is yours already") }
+        set_share(mut c, person.id, .Some(kid(change, "S:read-write").is_some()))
+    }
+    Calendars.save_calendar(ctx.user, c) catch { Refused { .. } => fail stop(403, "This calendar can't be shared") }
+    Response { status: 200 }
+}
+
+/// The `ACL` method (RFC 3744 §8.1): the listed people get access, everyone else loses it.
+priv fn set_acl(ctx: Context, p: Place, root: Node) -> Response needs { Calendars } fails { Stop } {
+    need_mine(p)?
+    let c = p.calendar.clone()
+    let kept: Vec<str> = []
+    for ace in root.kids {
+        if ace.name != "D:ace" || kid(ace, "D:protected").is_some() { continue }
+        let .Some(grant) = kid(ace, "D:grant") else { fail broken(403, "D:grant-only", "") }
+        let .Some(principal) = kid(ace, "D:principal") else { fail broken(403, "D:no-invert", "") }
+        let .Some(link) = kid(principal, "D:href") else { fail broken(403, "D:allowed-principal", "") }
+        let .Some(person) = person_at(ctx, link.text) else { fail broken(403, "D:recognized-principal", "") }
+        if person.id == ctx.user { continue }
+        let read = false
+        let write = false
+        for g in grant.kids {
+            for right in g.kids {
+                match right.name {
+                    "D:read" => { read = true },
+                    "D:write" | "D:all" => { write = true },
+                    "D:write-content" | "D:bind" | "D:unbind" | "D:write-properties" | "D:read-current-user-privilege-set" | "C:read-free-busy" => {},
+                    _ => { fail broken(403, "D:not-supported-privilege", "") },
+                }
+            }
+        }
+        if !read && !write { fail broken(403, "D:not-supported-privilege", "") }
+        kept.push(person.id.clone())
+        set_share(mut c, person.id, .Some(write))
+    }
+    c.shares.retain { s => kept.contains(s.user) }
+    Calendars.save_calendar(ctx.user, c) catch { Refused { .. } => fail stop(403, "This calendar can't be shared") }
+    Response { status: 200 }
+}

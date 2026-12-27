@@ -1,0 +1,551 @@
+/// When the components of a calendar object take place (RFC 4791 §9.9, RFC 5545 §3.8.5).
+namespace caldav
+
+/// The years 1 to 9999, which is what iCalendar can write.
+priv const EARLIEST: i64 = -62_135_596_800
+priv const LATEST: i64 = 253_402_300_799
+
+/// How far a search without an end looks for the next occurrence.
+priv const HORIZON: i64 = 100 * 366 * DAY
+
+/// The most occurrences one object is expanded into.
+priv const MAX_INSTANCES: u64 = 10_000
+
+/// Seconds of `20261224` or `20261224T180000Z`, read as UTC either way.
+priv fn moment(value: str) -> Option<i64> {
+    let v = value.trim()
+    if v.len() < 8 { return .None }
+    for i in 0..v.len() {
+        if v.byte(i) > 127 { return .None }
+    }
+    let day = std.time.parse_date("${v[0..4]}-${v[4..6]}-${v[6..8]}") catch { std.Malformed { .. } => return .None }
+    let at = std.time.days_from_civil(day) * DAY
+    if v.len() == 8 { return .Some(at) }
+    if v.len() < 15 || v.byte(8) != 'T' { return .None }
+    let hour = digits(v[9..11]) ?? return .None
+    let minute = digits(v[11..13]) ?? return .None
+    let second = digits(v[13..15]) ?? return .None
+    if hour > 23 || minute > 59 || second > 60 { return .None }
+    .Some(at + hour * 3600 + minute * 60 + second)
+}
+
+/// A short unsigned number, so that arithmetic on it can't overflow.
+priv fn digits(s: str) -> Option<i64> {
+    if s.is_empty() || s.len() > 9 { return .None }
+    let n: i64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_i64()
+    }
+    .Some(n)
+}
+
+/// Days follow the wall clock, seconds don't: a day can have 23 hours.
+@derive(Copy, Eq, Show)
+priv struct Length {
+    days: i64
+    secs: i64
+}
+
+/// `P1DT2H30M`, or negative with a minus. Longer than a century counts as unreadable.
+priv fn duration(value: str) -> Option<Length> {
+    let days: i64 = 0
+    let secs: i64 = 0
+    let from: u64 = 0
+    let v = value.trim()
+    let sign: i64 = if v.starts_with("-") { -1 } else { 1 }
+    for i in 0..v.len() {
+        let c = v.byte(i)
+        if c >= '0' && c <= '9' { continue }
+        if c > 127 { return .None }
+        if c == '+' || c == '-' || c == 'P' || c == 'T' {
+            from = i + 1
+            continue
+        }
+        let n = digits(v[from..i]) ?? return .None
+        match c {
+            'W' => { days += n * 7 },
+            'D' => { days += n },
+            'H' => { secs += n * 3600 },
+            'M' => { secs += n * 60 },
+            'S' => { secs += n },
+            _ => { return .None },
+        }
+        from = i + 1
+    }
+    if v.is_empty() || from != v.len() || days * DAY + secs > HORIZON { return .None }
+    .Some(Length { days: days * sign, secs: secs * sign })
+}
+
+/// A date or time in a file. `zone` is its place in [[Zones]].
+@derive(Copy, Eq, Show)
+priv struct Time {
+    local: i64
+    utc: i64
+    date: bool
+    zone: u64
+}
+
+/// The first is UTC, the second is for times that name no zone, the rest are the file's own.
+priv struct Zones {
+    list: Vec<Zone>
+}
+
+/// `floating` is the `VTIMEZONE` file of the calendar or the request; empty means UTC.
+priv fn zones_of(root: Component, floating: str) -> Zones {
+    let utc = Zone { id: "", parts: [] }
+    let other = Zone { id: "", parts: [] }
+    if !floating.is_empty() {
+        if (try parse_ics(floating)).ok() is .Some(file) {
+            for c in file.kids {
+                if c.kind == "VTIMEZONE" { other = zone_of(c) ?? Zone { id: "", parts: [] } }
+            }
+        }
+    }
+    let list: Vec<Zone> = [utc, other]
+    for c in root.kids {
+        if c.kind != "VTIMEZONE" { continue }
+        if (try zone_of(c)).ok() is .Some(z) { list.push(z) }
+    }
+    Zones { list }
+}
+
+priv fn to_utc(mut z: Zones, zone: u64, local: i64) -> i64 { utc_in(mut z.list[zone], local) }
+
+priv fn to_local(mut z: Zones, zone: u64, utc: i64) -> i64 { local_in(mut z.list[zone], utc) }
+
+priv fn read_time(mut z: Zones, f: Field, value: str) -> Option<Time> {
+    let v = value.trim()
+    let local = moment(v) ?? return .None
+    if v.ends_with("Z") { return .Some(Time { local, utc: local, date: false, zone: 0 }) }
+    let zone: u64 = 1
+    let id = param(f, "TZID") ?? ""
+    for i in 2..z.list.len() {
+        if !id.is_empty() && z.list[i].id == id { zone = i }
+    }
+    .Some(Time { local, utc: to_utc(mut z, zone, local), date: v.len() == 8, zone })
+}
+
+priv fn time_of(mut z: Zones, c: Component, name: str) -> Option<Time> {
+    for f in c.fields {
+        if f.name == name { return read_time(mut z, f, f.value) }
+    }
+    .None
+}
+
+/// From DTSTART to DTEND, DUE or DURATION.
+priv fn length_of(c: Component, start: Time, mut z: Zones) -> Length {
+    let end = time_of(mut z, c, if c.kind == "VTODO" { "DUE" } else { "DTEND" })
+    if end is .Some(e) {
+        if start.date { return Length { days: std.num.max(0, (e.local - start.local) / DAY), secs: 0 } }
+        return Length { days: 0, secs: std.num.max(0, e.utc - start.utc) }
+    }
+    if duration(c.get("DURATION") ?? "") is .Some(l) {
+        if l.days >= 0 && l.secs >= 0 { return l }
+    }
+    Length { days: if start.date && c.kind != "VTODO" { 1 } else { 0 }, secs: 0 }
+}
+
+priv fn end_after(mut z: Zones, zone: u64, local: i64, length: Length) -> i64 {
+    to_utc(mut z, zone, local + length.days * DAY) + length.secs
+}
+
+/// One occurrence, in Unix seconds.
+@derive(Copy, Eq, Show)
+priv struct Instance {
+    /// The component that describes it, as a place in the file's `kids`.
+    part: u64
+    /// Where the rule put it, which is its RECURRENCE-ID.
+    id: i64
+    start: i64
+    end: i64
+    date: bool
+}
+
+priv struct Override {
+    part: u64
+    id: Time
+    start: Time
+    length: Length
+    /// RANGE=THISANDFUTURE.
+    onward: bool
+}
+
+/// Repeats of one component before its overrides apply.
+@derive(Copy)
+priv struct Slot {
+    local: i64
+    utc: i64
+    length: Length
+}
+
+/// The occurrences that touch `from..=to`, both ends included, by start.
+/// `.None` when there are too many to work out.
+priv fn instances(root: Component, mut z: Zones, from: i64, to: i64) -> Option<Vec<Instance>> {
+    let out: Vec<Instance> = []
+    let overrides: Vec<Override> = []
+    for i in 0..root.kids.len() {
+        let c = root.kids[i].clone()
+        if c.kind == "VTIMEZONE" { continue }
+        for f in c.fields {
+            if f.name != "RECURRENCE-ID" { continue }
+            let id = read_time(mut z, f, f.value) ?? continue
+            let start = time_of(mut z, c, "DTSTART") ?? id
+            let length = length_of(c, start, mut z)
+            overrides.push(Override { part: i, id, start, length, onward: param(f, "RANGE") == .Some("THISANDFUTURE") })
+            out.push(Instance { part: i, id: id.utc, start: start.utc, end: end_after(mut z, start.zone, start.local, length), date: start.date })
+        }
+    }
+    for i in 0..root.kids.len() {
+        let c = root.kids[i].clone()
+        if c.kind == "VTIMEZONE" || c.get("RECURRENCE-ID").is_some() { continue }
+        let start = time_of(mut z, c, "DTSTART") ?? continue
+        let length = length_of(c, start, mut z)
+        let slots = slots_of(c, start, length, mut z, overrides, from, to) ?? return .None
+        for s in slots {
+            if overrides.any({ o => o.id.utc == s.utc }) { continue }
+            let found = Instance { part: i, id: s.utc, start: s.utc, end: end_after(mut z, start.zone, s.local, s.length), date: start.date }
+            let latest: Option<i64> = .None
+            for o in overrides {
+                if !o.onward || o.id.utc > s.utc || (latest ?? o.id.utc) > o.id.utc { continue }
+                latest = .Some(o.id.utc)
+                let local = s.local + o.start.local - o.id.local
+                found = Instance { part: o.part, id: s.utc, start: to_utc(mut z, o.start.zone, local), end: end_after(mut z, o.start.zone, local, o.length), date: o.start.date }
+            }
+            out.push(found)
+        }
+    }
+    out.retain { x => x.start <= to && x.end >= from }
+    out.sort_by { a, b => a.start.cmp(b.start) }
+    .Some(out)
+}
+
+/// What RRULE and RDATE add to `start`, less what EXDATE takes away.
+priv fn slots_of(c: Component, start: Time, length: Length, mut z: Zones, overrides: Vec<Override>, from: i64, to: i64) -> Option<Vec<Slot>> {
+    let gone: Vec<Time> = []
+    let locals: Vec<i64> = [start.local]
+    let slots: Vec<Slot> = []
+    // An override for all later occurrences can move them into the range from outside it.
+    let reach = length.days * DAY + length.secs + 2 * DAY
+    for o in overrides {
+        let moved = o.start.utc - o.id.utc
+        if o.onward { reach += (if moved < 0 { 0 - moved } else { moved }) + o.length.days * DAY + o.length.secs }
+    }
+    for f in c.fields {
+        if f.name == "EXDATE" {
+            for v in f.value.split(",") {
+                if read_time(mut z, f, v) is .Some(t) { gone.push(t) }
+            }
+        }
+        if f.name == "RDATE" {
+            for v in f.value.split(",") {
+                let halves = v.split("/")
+                let t = read_time(mut z, f, halves[0]) ?? continue
+                let own = length
+                if halves.len() == 2 {
+                    if read_time(mut z, f, halves[1]) is .Some(end) { own = Length { days: 0, secs: std.num.max(0, end.utc - t.utc) } }
+                    if duration(halves[1]) is .Some(l) { own = l }
+                }
+                // The other repeats count in the zone of DTSTART, so bring this one there.
+                slots.push(Slot { local: if t.zone == start.zone { t.local } else { to_local(mut z, start.zone, t.utc) }, utc: t.utc, length: own })
+            }
+        }
+    }
+    for f in c.fields {
+        if f.name != "RRULE" { continue }
+        let rule = (try rule_of(f.value)).ok() ?? return .None
+        let until: Option<i64> = .None
+        if rule.until is .Some(u) {
+            let t = moment(u) ?? return .None
+            until = .Some(if u.len() == 8 { t + DAY - 1 } else if u.ends_with("Z") && !start.date { to_local(mut z, start.zone, t) } else { t })
+        }
+        let found = repeats(rule, start.local, until, from - reach, to + reach, MAX_INSTANCES) ?? return .None
+        if found.len() == MAX_INSTANCES { return .None }
+        locals.append_copy(found)
+    }
+    for local in locals { slots.push(Slot { local, utc: to_utc(mut z, start.zone, local), length }) }
+    slots.sort_by { a, b => a.utc.cmp(b.utc) }
+    let out: Vec<Slot> = []
+    for s in slots {
+        if !out.is_empty() && out[out.len() - 1].utc == s.utc { continue }
+        let excluded = gone.any({ g => g.utc == s.utc || g.date && !start.date && g.local == std.i64.div_floor(s.local, DAY) * DAY })
+        if !excluded { out.push(s) }
+    }
+    .Some(out)
+}
+
+/// A `time-range`, with the ends it leaves out filled in.
+@derive(Copy, Eq, Show)
+priv struct Range {
+    from: i64
+    to: i64
+    endless: bool = false
+}
+
+priv fn range_of(n: Node) -> Option<Range> {
+    let start = attr(n, "start")
+    let end = attr(n, "end")
+    if start.is_empty() && end.is_empty() { return .None }
+    for v in [start.clone(), end.clone()] {
+        if !v.is_empty() && !(v.len() == 16 && v.ends_with("Z") && moment(v).is_some()) { return .None }
+    }
+    let r = Range { from: moment(start) ?? EARLIEST, to: moment(end) ?? LATEST, endless: end.is_empty() }
+    if r.to <= r.from { return .None }
+    .Some(r)
+}
+
+/// The table for `kind` in RFC 4791 §9.9.
+priv fn touches(c: Component, i: Instance, r: Range) -> bool {
+    if i.end == i.start { return r.from <= i.start && r.to > i.start }
+    if c.kind != "VTODO" { return r.from < i.end && r.to > i.start }
+    if c.get("DURATION").is_some() { return r.from <= i.end && r.to > i.start }
+    r.from < i.end && r.to > i.start
+}
+
+/// A `VTODO` without DTSTART goes by whatever other dates it has.
+priv fn undated_touches(c: Component, mut z: Zones, r: Range) -> bool {
+    if time_of(mut z, c, "DUE") is .Some(due) { return r.from < due.utc && r.to >= due.utc }
+    let done = time_of(mut z, c, "COMPLETED")
+    let made = time_of(mut z, c, "CREATED")
+    if done is .Some(d) {
+        if made is .Some(m) { return (r.from <= m.utc || r.from <= d.utc) && (r.to >= m.utc || r.to >= d.utc) }
+        return r.from <= d.utc && r.to >= d.utc
+    }
+    if made is .Some(m) { return r.to > m.utc }
+    true
+}
+
+/// For each of the file's `kids`, whether an occurrence it describes is in the range.
+priv fn hits(root: Component, mut z: Zones, r: Range) -> Vec<bool> {
+    let out = Vec.filled<bool>(root.kids.len(), false)
+    if r.endless {
+        // Almost everything shows up within a year; only then is a search for leap days worth it.
+        let last = r.from
+        for c in root.kids {
+            if time_of(mut z, c, "DTSTART") is .Some(t) { last = std.num.max(last, t.utc) }
+        }
+        for ahead in [400 * DAY, HORIZON] {
+            out = hits(root, mut z, Range { from: r.from, to: std.num.min(LATEST + 1, last + ahead) })
+            if out.any({ x => x }) { break }
+        }
+        return out
+    }
+    let found = instances(root, mut z, r.from, r.to)
+    for i in 0..root.kids.len() {
+        let c = root.kids[i].clone()
+        if c.kind == "VFREEBUSY" {
+            out[i] = !busy_in(c, r).is_empty()
+        } else if moment(c.get("DTSTART") ?? "").is_none() {
+            // Better shown than lost when a start can't be read.
+            out[i] = if c.get("DTSTART").is_some() { true } else { c.kind == "VTODO" && undated_touches(c, mut z, r) }
+        } else if found is .None {
+            out[i] = true
+        }
+    }
+    if found is .Some(list) {
+        for x in list {
+            if touches(root.kids[x.part], x, r) { out[x.part] = true }
+        }
+    }
+    out
+}
+
+/// Whether `alarm` in `root.kids[part]` goes off in the range.
+priv fn alarm_hits(root: Component, mut z: Zones, part: u64, alarm: Component, r: Range) -> bool {
+    for f in alarm.fields {
+        if f.name != "TRIGGER" { continue }
+        let again = duration(alarm.get("DURATION") ?? "") ?? Length { days: 0, secs: 0 }
+        let step = std.num.max(0, again.days * DAY + again.secs)
+        let times = 1 + std.num.min(1000, digits(alarm.get("REPEAT") ?? "") ?? 0)
+        let rings: Vec<i64> = []
+        if moment(f.value) is .Some(t) {
+            rings.push(t)
+        } else {
+            let l = duration(f.value) ?? return true
+            let ahead = l.days * DAY + l.secs
+            let reach = (if ahead < 0 { 0 - ahead } else { ahead }) + step * times
+            let to = if r.endless { std.num.min(LATEST, r.from + 400 * DAY) } else { r.to }
+            let found = instances(root, mut z, r.from - reach, to + reach) ?? return true
+            let at_end = param(f, "RELATED") == .Some("END")
+            for x in found {
+                if x.part == part { rings.push((if at_end { x.end } else { x.start }) + ahead) }
+            }
+        }
+        for ring in rings {
+            for n in 0..times {
+                let at = ring + n * step
+                if r.from <= at && r.to > at { return true }
+            }
+        }
+    }
+    false
+}
+
+/// A stretch of a FREEBUSY property.
+@derive(Copy, Eq, Show)
+priv struct Busy {
+    from: i64
+    to: i64
+    /// In the order FREEBUSY lists them: BUSY-UNAVAILABLE, BUSY, BUSY-TENTATIVE.
+    kind: u64
+}
+
+priv const BUSY_KINDS: [str; 3] = ["BUSY-UNAVAILABLE", "BUSY", "BUSY-TENTATIVE"]
+
+/// The busy times a `VFREEBUSY` lists, cut to the range.
+priv fn busy_in(c: Component, r: Range) -> Vec<Busy> {
+    let out: Vec<Busy> = []
+    for f in c.fields {
+        if f.name != "FREEBUSY" { continue }
+        let kind = param(f, "FBTYPE") ?? "BUSY"
+        if kind == "FREE" { continue }
+        for v in f.value.split(",") {
+            let halves = v.split("/")
+            if halves.len() != 2 { continue }
+            let from = moment(halves[0]) ?? continue
+            let to: i64 = 0
+            if duration(halves[1]) is .Some(l) { to = from + l.days * DAY + l.secs } else { to = moment(halves[1]) ?? continue }
+            if to <= r.from || from >= r.to { continue }
+            out.push(Busy { from: std.num.max(from, r.from), to: std.num.min(to, r.to), kind: if kind == BUSY_KINDS[0] { 0 } else if kind == BUSY_KINDS[2] { 2 } else { 1 } })
+        }
+    }
+    out
+}
+
+/// When one stored file makes its owner busy (RFC 4791 §7.10). `emails` are the owner's addresses:
+/// a declined invitation doesn't take time.
+priv fn busy_of(root: Component, mut z: Zones, r: Range, emails: Vec<str>) -> Option<Vec<Busy>> {
+    let out: Vec<Busy> = []
+    for c in root.kids {
+        if c.kind == "VFREEBUSY" { out.append_copy(busy_in(c, r)) }
+    }
+    for x in instances(root, mut z, r.from, r.to) ?? return .None {
+        let c = root.kids[x.part].clone()
+        if c.kind != "VEVENT" || x.end <= r.from || x.start >= r.to || x.end == x.start { continue }
+        if std.text.upper(c.get("TRANSP") ?? "") == "TRANSPARENT" { continue }
+        let status = std.text.upper(c.get("STATUS") ?? "")
+        let part = std.text.upper(partstat(c, emails) ?? "")
+        if status == "CANCELLED" || part == "DECLINED" { continue }
+        out.push(Busy { from: std.num.max(x.start, r.from), to: std.num.min(x.end, r.to), kind: if status == "TENTATIVE" || part == "TENTATIVE" { 2 } else { 1 } })
+    }
+    .Some(out)
+}
+
+/// The answer the person with these addresses gave to an invitation.
+priv fn partstat(c: Component, emails: Vec<str>) -> Option<str> {
+    for f in c.fields {
+        if f.name == "ATTENDEE" && is_person(f.value, emails) { return param(f, "PARTSTAT") }
+    }
+    .None
+}
+
+/// Whether the calendar address `uri` is one of `emails`.
+priv fn is_person(uri: str, emails: Vec<str>) -> bool {
+    let v = std.text.lower(uri.trim())
+    emails.any({ e => v == "mailto:${std.text.lower(e)}" })
+}
+
+/// A `VFREEBUSY` with the times in `found`, joined where they touch.
+priv fn free_busy(r: Range, now: i64, found: Vec<Busy>, extra: Vec<Field>) -> Component {
+    let c = Component { kind: "VFREEBUSY", fields: extra.clone(), kids: [] }
+    set_field(mut c, "DTSTAMP", "", stamp(now, false))
+    set_field(mut c, "DTSTART", "", stamp(r.from, false))
+    set_field(mut c, "DTEND", "", stamp(r.to, false))
+    for kind in 0..3 {
+        let list = found.clone()
+        list.retain { b => b.kind == kind }
+        list.sort_by { a, b => a.from.cmp(b.from) }
+        let joined: Vec<Busy> = []
+        for b in list {
+            let n = joined.len()
+            if n > 0 && b.from <= joined[n - 1].to {
+                joined[n - 1].to = std.num.max(joined[n - 1].to, b.to)
+            } else {
+                joined.push(b)
+            }
+        }
+        for b in joined {
+            c.fields.push(Field { name: "FREEBUSY", params: ";FBTYPE=${BUSY_KINDS[kind]}", value: "${stamp(b.from, false)}/${stamp(b.to, false)}" })
+        }
+    }
+    c
+}
+
+/// The file with every occurrence in the range spelled out in UTC (§9.6.5).
+priv fn expanded(root: Component, mut z: Zones, r: Range) -> Option<Component> {
+    let out = Component { kind: root.kind.clone(), fields: root.fields.clone(), kids: [] }
+    for c in root.kids {
+        if c.kind == "VTIMEZONE" || c.get("DTSTART").is_some() { continue }
+        out.kids.push(c.clone())
+    }
+    for x in instances(root, mut z, r.from, r.to) ?? return .None {
+        let c = root.kids[x.part].clone()
+        if !touches(c, x, r) { continue }
+        let repeats = c.get("RECURRENCE-ID").is_some() || c.get("RRULE").is_some() || c.get("RDATE").is_some()
+        let ends = if c.kind == "VTODO" { "DUE" } else { "DTEND" }
+        let has_end = c.get(ends).is_some()
+        c.fields.retain { f => !(f.name == "RRULE" || f.name == "RDATE" || f.name == "EXDATE" || f.name == "EXRULE" || f.name == "RECURRENCE-ID") }
+        if !x.date {
+            set_field(mut c, "DTSTART", "", stamp(x.start, false))
+            if has_end { set_field(mut c, ends, "", stamp(x.end, false)) }
+            if repeats { set_field(mut c, "RECURRENCE-ID", "", stamp(x.id, false)) }
+        } else {
+            set_field(mut c, "DTSTART", ";VALUE=DATE", stamp(to_local(mut z, 1, x.start), true))
+            if has_end { set_field(mut c, ends, ";VALUE=DATE", stamp(to_local(mut z, 1, x.end), true)) }
+            if repeats { set_field(mut c, "RECURRENCE-ID", ";VALUE=DATE", stamp(to_local(mut z, 1, x.id), true)) }
+        }
+        out.kids.push(c)
+    }
+    .Some(out)
+}
+
+/// The file without the overrides that have nothing to do with the range (§9.6.6).
+priv fn limited(root: Component, mut z: Zones, r: Range) -> Component {
+    let shown = hits(root, mut z, r)
+    let out = Component { kind: root.kind.clone(), fields: root.fields.clone(), kids: [] }
+    for i in 0..root.kids.len() {
+        let c = root.kids[i].clone()
+        let keep = shown[i] || c.kind == "VTIMEZONE" || c.get("RECURRENCE-ID").is_none()
+        if !keep {
+            // Its original time counts as well.
+            if time_of(mut z, c, "RECURRENCE-ID") is .Some(id) {
+                let length: i64 = 0
+                for m in root.kids {
+                    if m.kind != c.kind || m.get("RECURRENCE-ID").is_some() { continue }
+                    if time_of(mut z, m, "DTSTART") is .Some(s) {
+                        let l = length_of(m, s, mut z)
+                        length = l.days * DAY + l.secs
+                    }
+                }
+                keep = touches(c, Instance { part: i, id: id.utc, start: id.utc, end: id.utc + length, date: id.date }, r)
+            }
+        }
+        if keep { out.kids.push(c) }
+    }
+    out
+}
+
+/// The event as your own data: the opposite of [[Entry.to_event]]. `.None` for reminders and for files without a start.
+/// An event that repeats gives its first occurrence, and alerts, guests and links are left out, so
+/// keep `ics` as well if people should get those back.
+pub fn Event.to_entry(e: Event) -> Option<Entry> {
+    let .Ok(root) = try parse_ics(e.ics) else { return .None }
+    let z = zones_of(root, "")
+    for c in root.kids {
+        if c.kind != "VEVENT" || c.get("RECURRENCE-ID").is_some() { continue }
+        let start = time_of(mut z, c, "DTSTART") ?? return .None
+        let end = end_after(mut z, start.zone, start.local, length_of(c, start, mut z))
+        return .Some(Entry {
+            uid: plain(c.get("UID") ?? "")
+            title: plain(c.get("SUMMARY") ?? "")
+            // An all-day event means the date itself, wherever the reader is.
+            start: if start.date { start.local } else { start.utc }
+            end: if start.date { start.local + length_of(c, start, mut z).days * DAY } else { end }
+            all_day: start.date
+            location: plain(c.get("LOCATION") ?? "")
+            notes: plain(c.get("DESCRIPTION") ?? "")
+        })
+    }
+    .None
+}

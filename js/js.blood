@@ -1,0 +1,113 @@
+/// The library for JavaScript: `index.js` answers the operations of `caldav.Calendars`.
+namespace js
+
+extern service Js {
+    /// Runs `{"op","args"}` and returns the size of the answer it keeps for `take`.
+    fn call(request: [u8]) -> u32 = "host_call"
+    fn take(mut out: [u8]) = "host_take"
+}
+
+@derive(std.Json)
+priv struct Call {
+    op: str
+    args: Vec<str>
+}
+
+@derive(std.Json)
+priv struct Input {
+    request: caldav.Request
+    base: str
+    realm: str
+    now: i64
+}
+
+/// What JavaScript gives for an event: a calendar file, or fields to make one from.
+@derive(std.Json)
+priv struct Row {
+    name: str
+    ics: str = ""
+    entry: Vec<caldav.Entry> = []
+}
+
+/// What JavaScript gets when somebody saves an event.
+@derive(std.Json)
+priv struct Saved {
+    name: str
+    ics: str
+    entry: Vec<caldav.Entry>
+    repeats: bool
+}
+
+/// `none` is never used, but the type checker wants a value.
+priv fn ask<T: std.Json>(op: str, args: Vec<str>, move none: T) -> T needs { Js } {
+    let size = Js.call(std.json.encode(Call { op: op.clone(), args: args.clone() }))
+    let bytes = Vec.filled<u8>(size.to_u64(), 0)
+    Js.take(mut bytes)
+    // Stop here rather than report an empty calendar, which clients would copy.
+    let answer = try std.json.decode<T>(std.text.from_utf8_lossy(bytes))
+    assert answer.is_ok()
+    answer.ok() ?? none
+}
+
+/// For an operation that can say no.
+priv fn change(op: str, args: Vec<str>) needs { Js } fails { caldav.Refused } {
+    if !ask<bool>(op, args, false) { fail caldav.Refused {} }
+}
+
+priv fn event_of(row: Row) -> caldav.Event {
+    let ics = if row.entry.is_empty() { row.ics.clone() } else { row.entry[0].to_event().ics }
+    caldav.Event { name: row.name.clone(), ics }
+}
+
+priv fn repeats(ics: str) -> bool {
+    let root = caldav.parse_ics(ics) catch { std.Malformed { .. } => return false }
+    root.kids.any({ c => c.kind != "VTIMEZONE" && (c.get("RRULE").is_some() || c.get("RDATE").is_some()) })
+}
+
+priv layer caldav.Calendars.JavaScript: caldav.Calendars needs { Js } {
+    fn login(user: str, password: str) -> bool { ask<bool>("login", [user.clone(), password.clone()], false) }
+
+    fn people() -> Vec<caldav.Person> { ask<Vec<caldav.Person>>("people", [], []) }
+
+    fn calendars(user: str) -> Vec<caldav.Calendar> { ask<Vec<caldav.Calendar>>("calendars", [user.clone()], []) }
+
+    fn events(user: str, calendar: str) -> Vec<caldav.Event> {
+        let out: Vec<caldav.Event> = []
+        for row in ask<Vec<Row>>("events", [user.clone(), calendar.clone()], []) { out.push(event_of(row)) }
+        out
+    }
+
+    fn event(user: str, calendar: str, name: str) -> Option<caldav.Event> {
+        for row in ask<Vec<Row>>("event", [user.clone(), calendar.clone(), name.clone()], []) { return .Some(event_of(row)) }
+        .None
+    }
+
+    fn changes(user: str, calendar: str, version: str) -> Option<caldav.Changes> {
+        for c in ask<Vec<caldav.Changes>>("changes", [user.clone(), calendar.clone(), version.clone()], []) { return .Some(c.clone()) }
+        .None
+    }
+
+    fn save(user: str, calendar: str, event: caldav.Event) fails { caldav.Refused } {
+        let entry: Vec<caldav.Entry> = []
+        if event.to_entry() is .Some(e) { entry.push(e) }
+        let saved = Saved { name: event.name.clone(), ics: event.ics.clone(), entry, repeats: repeats(event.ics) }
+        change("save", [user.clone(), calendar.clone(), std.json.encode(saved)])?
+    }
+
+    fn delete(user: str, calendar: str, name: str) fails { caldav.Refused } { change("delete", [user.clone(), calendar.clone(), name.clone()])? }
+
+    fn save_calendar(user: str, c: caldav.Calendar) fails { caldav.Refused } { change("saveCalendar", [user.clone(), std.json.encode(c)])? }
+
+    fn delete_calendar(user: str, calendar: str) fails { caldav.Refused } { change("deleteCalendar", [user.clone(), calendar.clone()])? }
+
+    fn send(from: caldav.Person, to: str, ics: str) -> bool { ask<bool>("send", [std.json.encode(from), to.clone(), ics.clone()], false) }
+}
+
+@export("handle")
+pub fn handle(input: [u8]) needs { Js } {
+    let .Ok(i) = try std.json.decode<Input>(std.text.from_utf8_lossy(input)) else { return }
+    provide { caldav.Calendars.JavaScript } {
+        let response = caldav.handle(i.request, caldav.Options { base: i.base.clone(), realm: i.realm.clone(), now: i.now })
+        let _ = ask<bool>("respond", [std.json.encode(response)], false)
+    }
+}

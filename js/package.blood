@@ -1,0 +1,8 @@
+Package {
+    name: "js"
+    deps: [Dep { name: "caldav" }]
+    ffi: Ffi {
+        symbols: ["host_call", "host_take", "handle"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
+}

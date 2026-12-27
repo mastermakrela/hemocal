@@ -1,0 +1,450 @@
+/// Several people on one server: who sees what, sharing, and invitations.
+namespace caldav
+
+priv struct Row { owner: str, calendar: str, event: Event }
+
+priv struct Office {
+    calendars: Vec<Shared>
+    rows: Vec<Row>
+    /// Messages to people outside.
+    sent: Vec<str>
+}
+
+priv fn first_office() -> Office {
+    let calendars: Vec<Shared> = []
+    for who in ["ann", "bob", "cyd"] {
+        calendars.push(Shared { owner: who.clone(), calendar: Calendar { id: "work", name: "Work of $who" } })
+        calendars.push(Shared { owner: who.clone(), calendar: Calendar { id: "todo", name: "Reminders", components: ["VTODO"] } })
+    }
+    Office { calendars, rows: [], sent: [] }
+}
+
+priv layer Calendars.Office: Calendars {
+    let office: std.sync.Shared<std.sync.Mutex<Office>> = std.sync.Shared.new_mutex<Office>(first_office())
+    fn login(_user: str, password: str) -> bool { password == "pw" }
+    fn people() -> Vec<Person> {
+        [
+            Person { id: "ann", name: "Ann Archer", emails: ["ann@x.test", "archer@x.test"] },
+            Person { id: "bob", name: "Bob Baker", emails: ["bob@x.test"] },
+            Person { id: "cyd", name: "Cyd Cole", emails: ["cyd@x.test"] },
+        ]
+    }
+    fn calendars(user: str) -> Vec<Calendar> {
+        office.with_mutex { o =>
+            let out: Vec<Calendar> = []
+            for c in o.calendars {
+                if c.owner == user { out.push(c.calendar.clone()) }
+            }
+            out
+        }
+    }
+    fn events(user: str, calendar: str) -> Vec<Event> {
+        office.with_mutex { o =>
+            let out: Vec<Event> = []
+            for r in o.rows {
+                if r.owner == user && r.calendar == calendar { out.push(r.event.clone()) }
+            }
+            out
+        }
+    }
+    fn save(user: str, calendar: str, event: Event) fails { Refused } {
+        office.with_mutex { o =>
+            o.rows.retain { r => !(r.owner == user && r.calendar == calendar && r.event.name == event.name) }
+            o.rows.push(Row { owner: user.clone(), calendar: calendar.clone(), event: event.clone() })
+        }
+    }
+    fn delete(user: str, calendar: str, name: str) fails { Refused } {
+        office.with_mutex { o => o.rows.retain { r => !(r.owner == user && r.calendar == calendar && r.event.name == name) } }
+    }
+    fn save_calendar(user: str, calendar: Calendar) fails { Refused } {
+        office.with_mutex { o =>
+            for c in mut o.calendars {
+                if c.owner == user && c.calendar.id == calendar.id {
+                    c.calendar = calendar.clone()
+                    return
+                }
+            }
+            o.calendars.push(Shared { owner: user.clone(), calendar: calendar.clone() })
+        }
+    }
+    fn delete_calendar(user: str, calendar: str) fails { Refused } {
+        office.with_mutex { o =>
+            o.calendars.retain { c => !(c.owner == user && c.calendar.id == calendar) }
+            o.rows.retain { r => !(r.owner == user && r.calendar == calendar) }
+        }
+    }
+    fn send(from: Person, to: str, ics: str) -> bool {
+        office.with_mutex { o => o.sent.push("${from.id} $to ${ics.contains("METHOD:REQUEST")}") }
+        to.contains("reachable")
+    }
+}
+
+/// Says that everything is shared with everyone.
+priv layer Calendars.Careless: Calendars {
+    fn login(_user: str, _password: str) -> bool { true }
+    fn people() -> Vec<Person> { [Person { id: "ann", name: "Ann" }, Person { id: "bob", name: "Bob" }] }
+    fn calendars(_user: str) -> Vec<Calendar> { [Calendar { id: "work", name: "Work", shares: [Share { user: "cyd" }] }] }
+    fn shared(_user: str) -> Vec<Shared> { [Shared { owner: "ann", calendar: Calendar { id: "work", name: "Work", shares: [Share { user: "cyd" }] } }] }
+    fn events(_user: str, _calendar: str) -> Vec<Event> { [Entry { uid: "a", title: "Secret", start: 0, end: 60 }.to_event()] }
+    fn save(_user: str, _calendar: str, _event: Event) fails { Refused } { fail Refused {} }
+    fn delete(_user: str, _calendar: str, _name: str) fails { Refused } { fail Refused {} }
+}
+
+test "a layer that returns too much doesn't share it" {
+    provide { Calendars.Careless } {
+        assert by("bob", "GET", "/ann/work/a.ics", [], "").status == 403
+        assert !by("bob", "PROPFIND", "/bob/", [h("Depth", "1")], "").body.contains("ann")
+    }
+}
+
+/// 26 December 2026, 12:00 UTC.
+priv const NOW: i64 = 1_798_286_400
+
+priv fn by(who: str, method: str, path: str, headers: Vec<Header>, body: str) -> Response needs { Calendars } {
+    let all = headers.clone()
+    all.push(h("Authorization", "Basic ${std.enc.base64_str("$who:pw", .Standard)}"))
+    handle(Request { method: method.clone(), path: path.clone(), headers: all, body: body.clone() }, Options { now: NOW })
+}
+
+/// A meeting organized by Ann. `lines` go into the event, `more` after it.
+priv fn meeting(uid: str, lines: str, more: str) -> str {
+    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:test\r\nBEGIN:VEVENT\r\nUID:$uid\r\nDTSTAMP:20261201T000000Z\r\nSUMMARY:Lunch\r\nORGANIZER;CN=Ann:mailto:ann@x.test\r\n$lines\r\nEND:VEVENT\r\n${more}END:VCALENDAR\r\n"
+}
+
+priv const NOON: str = "DTSTART:20270104T120000Z\r\nDTEND:20270104T130000Z"
+priv const BOTH: str = "ATTENDEE;PARTSTAT=ACCEPTED:mailto:ann@x.test\r\nATTENDEE;CN=Bob;RSVP=TRUE;PARTSTAT=NEEDS-ACTION:mailto:bob@x.test\r\nATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:cyd@x.test"
+
+/// The one event in a calendar, unfolded.
+priv fn only(who: str, calendar: str) -> str needs { Calendars } {
+    let all = Calendars.events(who, calendar)
+    if all.len() != 1 { return "${all.len()} events" }
+    all[0].ics.replace("\r\n ", "")
+}
+
+priv fn propfind_of(who: str, path: str, names: str) -> str needs { Calendars } {
+    by(who, "PROPFIND", path, [h("Depth", "0")], "<A:propfind $A xmlns:S=\"http://calendarserver.org/ns/\"><A:prop>$names</A:prop></A:propfind>").body
+}
+
+priv fn share_with(address: str, access: str) -> str {
+    "<S:share xmlns:D=\"DAV:\" xmlns:S=\"http://calendarserver.org/ns/\"><S:set><D:href>$address</D:href><S:$access/></S:set></S:share>"
+}
+
+test "nobody reaches a calendar that isn't shared with them" {
+    provide { Calendars.Office } {
+        assert by("ann", "PUT", "/ann/work/a.ics", [], ics("a", "Secret")).status == 201
+        assert by("bob", "PUT", "/bob/work/b.ics", [], ics("b", "Mine")).status == 201
+        let before = "${Calendars.calendars("ann")} ${Calendars.events("ann", "work")}"
+        let ask = "<A:prop><A:getetag/><B:calendar-data/><A:displayname/><A:acl/></A:prop>"
+        let range = "<B:time-range start=\"20260101T000000Z\" end=\"20280101T000000Z\"/>"
+        let tries: Vec<(str, str, str)> = [
+            ("GET", "/ann/work/a.ics", ""), ("HEAD", "/ann/work/a.ics", ""),
+            ("GET", "/bob/ann~work/a.ics", ""), ("GET", "/bob/%2e%2e/ann/work/a.ics", ""), ("GET", "/ann/inbox/a.ics", ""),
+            ("PUT", "/ann/work/a.ics", ics("a", "Changed")), ("PUT", "/ann/work/new.ics", ics("n", "New")),
+            ("PUT", "/bob/ann~work/new.ics", ics("n", "New")),
+            ("DELETE", "/ann/work/a.ics", ""), ("DELETE", "/ann/work/", ""), ("DELETE", "/ann/", ""), ("DELETE", "/bob/ann~work/", ""),
+            ("PROPFIND", "/ann/work/", "<A:propfind $A>$ask</A:propfind>"), ("PROPFIND", "/ann/inbox/", ""), ("PROPFIND", "/ann/outbox/", ""),
+            ("PROPPATCH", "/ann/work/", "<A:propertyupdate $A><A:set><A:prop><A:displayname>X</A:displayname></A:prop></A:set></A:propertyupdate>"),
+            ("MKCOL", "/ann/new/", ""), ("MKCALENDAR", "/ann/new/", ""),
+            ("REPORT", "/ann/work/", "<A:sync-collection $A><A:sync-token/>$ask</A:sync-collection>"),
+            ("REPORT", "/ann/work/", "<B:free-busy-query $A>$range</B:free-busy-query>"),
+            ("REPORT", "/bob/work/", "<B:calendar-multiget $A>$ask<A:href>/ann/work/a.ics</A:href></B:calendar-multiget>"),
+            ("REPORT", "/ann/", "<B:calendar-query $A>$ask<B:filter><B:comp-filter name=\"VCALENDAR\"/></B:filter></B:calendar-query>"),
+            ("REPORT", "/ann/", "<B:free-busy-query $A>$range</B:free-busy-query>"),
+            ("POST", "/ann/work/", share_with("mailto:bob@x.test", "read-write")), ("POST", "/ann/outbox/", ""),
+            ("ACL", "/ann/work/", "<A:acl $A><A:ace><A:principal><A:href>/bob/</A:href></A:principal><A:grant><A:privilege><A:read/></A:privilege></A:grant></A:ace></A:acl>"),
+        ]
+        for t in tries {
+            let r = by("bob", t.0, t.1, [h("Depth", "0")], t.2)
+            let leaks = r.body.contains("Secret") || r.body.contains("Work of ann") || r.body.contains("FREEBUSY;")
+            // Reports answer 207 with what the person may see, which here is nothing.
+            let refused = r.status >= 400 || t.0 == "REPORT"
+            assert "${t.0} ${t.1} $refused $leaks" == "${t.0} ${t.1} true false"
+        }
+        for to in ["/ann/work/b.ics", "https://x.test/ann/work/a.ics", "/ann/new/b.ics"] {
+            for method in ["COPY", "MOVE"] { assert by("bob", method, "/bob/work/b.ics", [h("Destination", to)], "").status >= 400 }
+        }
+        assert by("bob", "COPY", "/ann/work/a.ics", [h("Destination", "/bob/work/a.ics")], "").status == 403
+        let deep = by("bob", "REPORT", "/", [], "<A:expand-property $A><A:property name=\"current-user-principal\"><A:property name=\"displayname\"/></A:property></A:expand-property>").body
+        assert deep.contains("Bob Baker") && !deep.contains("Ann")
+        assert "${Calendars.calendars("ann")} ${Calendars.events("ann", "work")}" == before
+        assert Calendars.events("bob", "work").len() == 1
+    }
+}
+
+test "a shared calendar joins the other person's list until it's taken back" {
+    provide { Calendars.Office } {
+        let alarm = ics("a", "Party").replace("END:VEVENT", "TRANSP:TRANSPARENT\r\nBEGIN:VALARM\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\nEND:VEVENT")
+        assert by("ann", "PUT", "/ann/work/a.ics", [], alarm).status == 201
+        assert by("ann", "POST", "/ann/work/", [], share_with("mailto:nobody@x.test", "read")).status == 403
+        assert by("ann", "POST", "/ann/work/", [], share_with("mailto:BOB@x.test", "read")).status == 200
+        assert propfind_of("ann", "/ann/work/", "<A:resourcetype/>").contains("<S:shared-owner/>")
+        let invite = propfind_of("ann", "/ann/work/", "<S:invite/>")
+        assert invite.contains("<S:user><D:href>mailto:bob@x.test</D:href><S:common-name>Bob Baker</S:common-name><S:invite-accepted/><S:access><S:read/></S:access></S:user>")
+        let list = by("bob", "PROPFIND", "/bob/", [h("Depth", "1")], "").body
+        assert list.contains("<D:href>/bob/ann~work/</D:href>") && list.contains("Work of ann")
+        let shared = propfind_of("bob", "/bob/ann~work/", "<A:resourcetype/><A:owner/><A:current-user-privilege-set/><A:acl/>")
+        assert shared.contains("<S:shared/>") && shared.contains("<D:owner><D:href>/ann/</D:href></D:owner>")
+        assert !shared.contains("<D:write-content/>") && shared.contains("<D:acl/></D:prop><D:status>HTTP/1.1 404")
+        // Alarms and free time are Ann's own.
+        for path in ["/bob/ann~work/a.ics", "/ann/work/a.ics"] {
+            let seen = by("bob", "GET", path, [], "")
+            assert seen.status == 200 && seen.body == ics("a", "Party")
+            assert by("bob", "PUT", path, [], ics("a", "Changed")).body.contains("<D:need-privileges>")
+            assert by("bob", "DELETE", path, [], "").status == 403
+        }
+        assert by("bob", "GET", "/cyd/work/a.ics", [], "").status == 403
+        // Bob's own name for it, although he can only read it.
+        let rename = "<A:propertyupdate $A><A:set><A:prop><A:displayname>Ann's</A:displayname></A:prop></A:set></A:propertyupdate>"
+        assert by("bob", "PROPPATCH", "/bob/ann~work/", [], rename).body.contains("200 OK")
+        assert propfind_of("bob", "/bob/ann~work/", "<A:displayname/>").contains("Ann's")
+        assert propfind_of("ann", "/ann/work/", "<A:displayname/>").contains("Work of ann")
+        assert by("bob", "POST", "/bob/ann~work/", [], share_with("mailto:cyd@x.test", "read")).status == 403
+
+        assert by("ann", "POST", "/ann/work/", [], share_with("/bob/", "read-write")).status == 200
+        assert by("bob", "PUT", "/bob/ann~work/a.ics", [], ics("a", "Changed")).status == 204
+        let kept = only("ann", "work")
+        assert kept.contains("SUMMARY:Changed") && kept.contains("TRIGGER:-PT5M") && kept.contains("TRANSP:TRANSPARENT")
+        assert by("bob", "PUT", "/bob/ann~work/b.ics", [], ics("b", "From Bob")).status == 201
+        assert by("bob", "MOVE", "/bob/ann~work/b.ics", [h("Destination", "/bob/work/b.ics")], "").status == 403
+        assert by("bob", "PUT", "/bob/ann~work/m.ics", [], meeting("m", "$NOON\r\n$BOTH", "").replace("ORGANIZER;CN=Ann:mailto:ann", "ORGANIZER:mailto:bob")).status == 403
+        assert by("bob", "DELETE", "/bob/ann~work/b.ics", [], "").status == 204
+
+        assert by("bob", "DELETE", "/bob/ann~work/", [], "").status == 204
+        assert by("bob", "GET", "/ann/work/a.ics", [], "").status == 403
+        assert Calendars.events("ann", "work").len() == 1
+        assert !propfind_of("ann", "/ann/work/", "<A:resourcetype/>").contains("shared")
+    }
+}
+
+test "the ACL method gives and takes the same access" {
+    provide { Calendars.Office } {
+        let acl = "<A:acl $A><A:ace><A:principal><A:href>WHO</A:href></A:principal><A:grant><A:privilege><A:read/></A:privilege>MORE</A:grant></A:ace></A:acl>"
+        assert by("ann", "ACL", "/ann/work/", [], acl.replace("WHO", "/bob/").replace("MORE", "<A:privilege><A:write/></A:privilege>")).status == 200
+        assert by("bob", "PUT", "/ann/work/a.ics", [], ics("a", "From Bob")).status == 201
+        assert propfind_of("ann", "/ann/work/", "<A:acl/>").contains("<D:href>/bob/</D:href></D:principal><D:grant><D:privilege><D:read/></D:privilege><D:privilege><D:write/></D:privilege></D:grant></D:ace>")
+        assert by("ann", "ACL", "/ann/work/", [], acl.replace("WHO", "/cyd/").replace("MORE", "")).status == 200
+        assert by("bob", "GET", "/ann/work/a.ics", [], "").status == 403
+        assert by("cyd", "GET", "/ann/work/a.ics", [], "").status == 200
+        assert by("ann", "ACL", "/ann/work/", [], acl.replace("WHO", "/eve/").replace("MORE", "")).body.contains("recognized-principal")
+        assert by("ann", "ACL", "/ann/work/", [], acl.replace("grant", "deny")).body.contains("grant-only")
+        assert by("ann", "ACL", "/ann/work/", [], "<A:acl $A/>").status == 200
+        assert by("cyd", "GET", "/ann/work/a.ics", [], "").status == 403
+    }
+}
+
+test "people find each other" {
+    provide { Calendars.Office } {
+        let ask = "<A:principal-property-search $A><A:property-search><A:prop><A:displayname/></A:prop><A:match>COL</A:match></A:property-search><A:prop><A:displayname/><B:calendar-user-address-set/></A:prop></A:principal-property-search>"
+        let found = by("ann", "REPORT", "/", [h("Depth", "0")], ask).body
+        assert found.contains("Cyd Cole") && found.contains("<D:href>mailto:cyd@x.test</D:href>") && !found.contains("Bob")
+        let apple = "<S:calendarserver-principal-search xmlns:S=\"http://calendarserver.org/ns/\" xmlns:A=\"DAV:\" context=\"attendee\"><S:search-token>ba</S:search-token><A:prop><A:displayname/></A:prop></S:calendarserver-principal-search>"
+        let more = by("ann", "REPORT", "/", [], apple).body
+        assert more.contains("Bob Baker") && !more.contains("Cyd")
+        let mine = propfind_of("bob", "/bob/", "<B:schedule-inbox-URL/><B:schedule-outbox-URL/><B:calendar-user-type/>")
+        assert mine.contains("<D:href>/bob/inbox/</D:href>") && mine.contains("INDIVIDUAL")
+        assert !propfind_of("bob", "/ann/", "<A:displayname/><B:schedule-inbox-URL/>").contains("/ann/inbox/")
+        let nested = by("bob", "REPORT", "/bob/", [], "<A:expand-property $A><A:property name=\"schedule-inbox-URL\" namespace=\"urn:ietf:params:xml:ns:caldav\"><A:property name=\"schedule-default-calendar-URL\" namespace=\"urn:ietf:params:xml:ns:caldav\"/></A:property></A:expand-property>").body
+        assert nested.contains("<C:schedule-inbox-URL><D:response><D:href>/bob/inbox/</D:href>") && nested.contains("<D:href>/bob/work/</D:href>")
+        assert header_of(by("bob", "OPTIONS", "/", [], ""), "DAV").contains("calendar-auto-schedule")
+        assert by("bob", "PROPFIND", "/bob/inbox/", [h("Depth", "1")], "").status == 207
+        assert by("bob", "MKCOL", "/bob/inbox/", [], "").status == 403
+    }
+}
+
+test "an invitation arrives, is accepted, and everyone hears about it" {
+    provide { Calendars.Office } {
+        let made = by("ann", "PUT", "/ann/work/m.ics", [], meeting("m", "$NOON\r\n$BOTH\r\nATTENDEE:mailto:reachable@y.test\r\nATTENDEE:mailto:lost@y.test\r\nTRANSP:TRANSPARENT", ""))
+        assert made.status == 201
+        // What's stored isn't what was sent, so there is no ETag to go by.
+        assert header_of(made, "ETag") == "" && header_of(made, "Schedule-Tag") != ""
+        let mine = only("ann", "work")
+        assert mine.contains("ATTENDEE;CN=Bob;RSVP=TRUE;PARTSTAT=NEEDS-ACTION;SCHEDULE-STATUS=1.2:mailto:bob@x.test")
+        assert mine.contains("SCHEDULE-STATUS=1.1:mailto:reachable@y.test") && mine.contains("SCHEDULE-STATUS=3.7:mailto:lost@y.test")
+        assert mine.contains("ATTENDEE;PARTSTAT=ACCEPTED:mailto:ann@x.test")
+
+        let got = only("bob", "work")
+        assert got.contains("SUMMARY:Lunch") && !got.contains("SCHEDULE-STATUS") && !got.contains("METHOD") && !got.contains("TRANSP")
+        let news = only("bob", "inbox")
+        assert news.contains("METHOD:REQUEST") && news.contains("DTSTAMP:20261226T120000Z")
+        let list = by("bob", "PROPFIND", "/bob/inbox/", [h("Depth", "1")], "").body
+        assert list.contains("<C:schedule-inbox/>") && list.contains(Calendars.events("bob", "inbox")[0].name)
+
+        let path = "/bob/work/${Calendars.events("bob", "work")[0].name}"
+        let tag = header_of(by("ann", "GET", "/ann/work/m.ics", [], ""), "Schedule-Tag")
+        let cyd_tag = header_of(by("cyd", "GET", path.replace("bob", "cyd"), [], ""), "Schedule-Tag")
+        let yes = got.replace("RSVP=TRUE;PARTSTAT=NEEDS-ACTION", "PARTSTAT=ACCEPTED").replace("END:VEVENT", "BEGIN:VALARM\r\nTRIGGER:-PT10M\r\nEND:VALARM\r\nEND:VEVENT")
+        assert by("bob", "PUT", path, [h("If-Match", etag(Calendars.events("bob", "work")[0].ics))], yes).status == 204
+        assert only("ann", "work").contains("PARTSTAT=ACCEPTED;SCHEDULE-STATUS=2.0:mailto:bob@x.test")
+        assert only("ann", "inbox").contains("METHOD:REPLY")
+        assert only("cyd", "work").contains("PARTSTAT=ACCEPTED:mailto:bob@x.test")
+        assert only("bob", "work").contains("ORGANIZER;CN=Ann;SCHEDULE-STATUS=1.2:mailto:ann@x.test")
+        // Only the answers differ, so the others can still save over it.
+        assert header_of(by("ann", "GET", "/ann/work/m.ics", [], ""), "Schedule-Tag") == tag
+        assert header_of(by("cyd", "GET", path.replace("bob", "cyd"), [], ""), "Schedule-Tag") == cyd_tag
+        assert Calendars.events("cyd", "inbox").len() == 1
+
+        // Ann's app still has the old answers when she renames it: Bob stays accepted.
+        assert by("ann", "PUT", "/ann/work/m.ics", [h("If-Schedule-Tag-Match", "\"old\"")], mine).status == 412
+        assert by("ann", "PUT", "/ann/work/m.ics", [h("If-Schedule-Tag-Match", tag)], mine.replace("Lunch", "Brunch")).status == 204
+        assert only("ann", "work").contains("PARTSTAT=ACCEPTED;SCHEDULE-STATUS=1.2:mailto:bob@x.test")
+        assert only("bob", "work").contains("SUMMARY:Brunch") && only("bob", "work").contains("TRIGGER:-PT10M")
+
+        // Another time asks again.
+        assert by("ann", "PUT", "/ann/work/m.ics", [], only("ann", "work").replace("T120000Z\r\nDTEND", "T110000Z\r\nDTEND")).status == 204
+        assert only("bob", "work").contains("PARTSTAT=NEEDS-ACTION") && only("bob", "work").contains("SEQUENCE:1")
+
+        // Bob is no longer invited, then the meeting is off.
+        let without = only("ann", "work").split("\r\n")
+        without.retain { l => !l.contains("bob@x.test") }
+        assert by("ann", "PUT", "/ann/work/m.ics", [], std.text.join(without, "\r\n")).status == 204
+        assert only("bob", "work").contains("STATUS:CANCELLED")
+        assert !only("cyd", "work").contains("CANCELLED")
+        assert by("ann", "DELETE", "/ann/work/m.ics", [], "").status == 204
+        assert only("cyd", "work").contains("STATUS:CANCELLED")
+        assert by("cyd", "DELETE", "/cyd/work/${Calendars.events("cyd", "work")[0].name}", [], "").status == 204
+    }
+}
+
+test "an attendee can only change what is theirs" {
+    provide { Calendars.Office } {
+        assert by("ann", "PUT", "/ann/work/m.ics", [], meeting("m", "$NOON\r\n$BOTH", "")).status == 201
+        let path = "/bob/work/${Calendars.events("bob", "work")[0].name}"
+        let got = only("bob", "work")
+        for bad in [got.replace("Lunch", "Dinner"), got.replace("T130000Z", "T140000Z"), got.replace("CN=Ann:mailto:ann@", "CN=Ann:mailto:bob@"), got.replace("bob@x.test", "eve@x.test")] {
+            assert by("bob", "PUT", path, [], bad).body.contains("<C:allowed-attendee-scheduling-object-change/>")
+        }
+        // Answering for someone else doesn't count.
+        assert by("bob", "PUT", path, [], got.replace("PARTSTAT=NEEDS-ACTION:mailto:cyd", "PARTSTAT=ACCEPTED:mailto:cyd")).status == 204
+        assert only("bob", "work").contains("PARTSTAT=NEEDS-ACTION:mailto:cyd@x.test")
+        assert !only("ann", "work").contains("PARTSTAT=ACCEPTED:mailto:cyd@x.test") && Calendars.events("ann", "inbox").is_empty()
+        // The same meeting twice in one person's calendars would be answered twice.
+        assert by("bob", "MKCOL", "/bob/more/", [], "<A:mkcol $A><A:set><A:prop><A:resourcetype><A:collection/><B:calendar/></A:resourcetype></A:prop></A:set></A:mkcol>").status == 201
+        assert by("bob", "PUT", "/bob/more/x.ics", [], got).body.contains("<C:unique-scheduling-object-resource><D:href>$path</D:href>")
+        assert by("bob", "COPY", path, [h("Destination", "/bob/more/x.ics")], "").status == 403
+        assert by("bob", "MOVE", path, [h("Destination", "/bob/more/x.ics")], "").status == 201
+        assert Calendars.events("ann", "inbox").is_empty()
+        // Cyd can't take over the meeting by sending her own with the same UID.
+        let forged = meeting("m", "$NOON\r\n$BOTH", "").replace("ORGANIZER;CN=Ann:mailto:ann", "ORGANIZER:mailto:cyd").replace("Lunch", "Forged")
+        assert by("cyd", "DELETE", path.replace("bob", "cyd"), [h("Schedule-Reply", "F")], "").status == 204
+        assert Calendars.events("ann", "inbox").is_empty()
+        assert by("cyd", "PUT", "/cyd/work/f.ics", [], forged).status == 201
+        assert only("cyd", "work").contains("SCHEDULE-STATUS=5.1:mailto:bob@x.test")
+        assert !only("bob", "more").contains("Forged") && !only("ann", "work").contains("Forged")
+        // Deleting it says no.
+        assert by("bob", "DELETE", "/bob/more/x.ics", [], "").status == 204
+        assert only("ann", "work").contains("PARTSTAT=DECLINED;SCHEDULE-STATUS=2.0:mailto:bob@x.test")
+        assert by("bob", "DELETE", "/bob/more/", [], "").status == 204
+        assert by("bob", "DELETE", "/bob/work/", [], "").body.contains("<C:default-calendar-needed/>")
+    }
+}
+
+test "repeating meetings can differ for each person" {
+    provide { Calendars.Office } {
+        let daily = "$NOON\r\nRRULE:FREQ=DAILY;COUNT=5\r\nATTENDEE:mailto:ann@x.test\r\nATTENDEE:mailto:bob@x.test"
+        let with_cyd = "BEGIN:VEVENT\r\nUID:m\r\nRECURRENCE-ID:20270105T120000Z\r\nDTSTART:20270105T120000Z\r\nDTEND:20270105T130000Z\r\nSUMMARY:Guest\r\nORGANIZER:mailto:ann@x.test\r\nATTENDEE:mailto:cyd@x.test\r\nEND:VEVENT\r\n"
+        assert by("ann", "PUT", "/ann/work/m.ics", [], meeting("m", daily, with_cyd)).status == 201
+        let guest = only("cyd", "work")
+        assert guest.contains("SUMMARY:Guest") && !guest.contains("Lunch")
+        let got = only("bob", "work")
+        assert got.contains("EXDATE:20270105T120000Z") && !got.contains("Guest")
+        // Bob skips the 6th by deleting that day, and accepts the 7th only.
+        let path = "/bob/work/${Calendars.events("bob", "work")[0].name}"
+        let seventh = "BEGIN:VEVENT\r\nUID:m\r\nRECURRENCE-ID:20270107T120000Z\r\nDTSTART:20270107T120000Z\r\nDTEND:20270107T130000Z\r\nSUMMARY:Lunch\r\nORGANIZER;CN=Ann:mailto:ann@x.test\r\nATTENDEE:mailto:ann@x.test\r\nATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@x.test\r\nEND:VEVENT\r\nEND:VCALENDAR"
+        let answer = by("bob", "PUT", path, [], got.replace("END:VEVENT", "EXDATE:20270106T120000Z\r\nEND:VEVENT").replace("END:VCALENDAR", seventh))
+        assert answer.status == 204
+        let mine = parse_ics(only("ann", "work"))?
+        let z = zones_of(mine, "")
+        let ann = Context { user: "ann", base: "", now: NOW, people: Calendars.people() }
+        let bob = Calendars.people()[1].clone()
+        let said: str = ""
+        for day in ["20270106", "20270107"] {
+            let at = part_at(mine, mut z, moment("${day}T120000Z")) ?? 0
+            said.push("${part_for(ann, bob, mine.kids[at])} ${mine.kids[at].get("DTEND") ?? ""} ")
+        }
+        assert said == "DECLINED 20270106T130000Z ACCEPTED 20270107T130000Z "
+        assert part_for(ann, bob, mine.kids[0]) == "NEEDS-ACTION"
+        // News from Ann doesn't bring the skipped day back.
+        assert by("ann", "PUT", "/ann/work/m.ics", [], only("ann", "work").replace("SUMMARY:Lunch", "SUMMARY:Dinner")).status == 204
+        let now = only("bob", "work")
+        assert now.contains("SUMMARY:Dinner") && now.contains("EXDATE:20270106T120000Z") && !now.contains("RECURRENCE-ID:20270106")
+        assert by("ann", "PUT", "/ann/work/x.ics", [], meeting("x", "$NOON\r\n$BOTH", with_cyd.replace("UID:m", "UID:x").replace("ann@x", "bob@x"))).body.contains("<C:same-organizer-in-all-components/>")
+    }
+}
+
+test "asking for busy times tells when, not what" {
+    provide { Calendars.Office } {
+        assert by("bob", "PUT", "/bob/work/b.ics", [], ics("b", "Dentist")).status == 201
+        let ask = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VFREEBUSY\r\nUID:q\r\nORGANIZER:mailto:ann@x.test\r\nATTENDEE:mailto:bob@x.test\r\nATTENDEE:mailto:who@y.test\r\nDTSTART:20261225T000000Z\r\nDTEND:20261226T000000Z\r\nEND:VFREEBUSY\r\nEND:VCALENDAR\r\n"
+        let r = by("ann", "POST", "/ann/outbox/", [h("Content-Type", "text/calendar")], ask)
+        assert r.status == 200
+        assert r.body.contains("FREEBUSY;FBTYPE=BUSY:20261225T100000Z/20261225T110000Z") && !r.body.contains("Dentist")
+        assert r.body.contains("<D:href>mailto:who@y.test</D:href></C:recipient><C:request-status>3.7;")
+        assert !by("ann", "POST", "/ann/outbox/", [], ask.replace("UID:q", "UID:q\r\nX-CALENDARSERVER-MASK-UID:b")).body.contains("FREEBUSY;")
+        assert by("bob", "POST", "/bob/outbox/", [], ask).body.contains("<C:valid-organizer/>")
+        assert by("ann", "POST", "/ann/outbox/", [], ask.replace("REQUEST", "REPLY")).status == 400
+        assert by("bob", "PROPPATCH", "/bob/work/", [], "<A:propertyupdate $A><A:set><A:prop><B:schedule-calendar-transp><B:transparent/></B:schedule-calendar-transp></A:prop></A:set></A:propertyupdate>").body.contains("200 OK")
+        assert !by("ann", "POST", "/ann/outbox/", [], ask).body.contains("FREEBUSY;")
+        let own = by("bob", "REPORT", "/bob/work/", [], "<B:free-busy-query $A><B:time-range start=\"20261225T103000Z\" end=\"20261226T000000Z\"/></B:free-busy-query>")
+        assert own.status == 200 && own.body.contains("FREEBUSY;FBTYPE=BUSY:20261225T103000Z/20261225T110000Z")
+    }
+}
+
+test "queries look inside events and return the parts asked for" {
+    provide { Calendars.Office } {
+        let party = ics("p", "Tea\\, cake").replace("SUMMARY", "ATTENDEE;PARTSTAT=TENTATIVE:mailto:q@x.test\r\nRRULE:FREQ=DAILY;COUNT=3\r\nSUMMARY").replace("END:VEVENT", "BEGIN:VALARM\r\nACTION:AUDIO\r\nTRIGGER:-PT1H\r\nEND:VALARM\r\nEND:VEVENT")
+        assert by("ann", "PUT", "/ann/work/p.ics", [], party).status == 201
+        assert by("ann", "PUT", "/ann/work/o.ics", [], ics("o", "Other").replace("20261225", "20261101")).status == 201
+        let ask = "<B:calendar-query $A><A:prop><A:getetag/></A:prop><B:filter><B:comp-filter name=\"VCALENDAR\"><B:comp-filter name=\"VEVENT\">X</B:comp-filter></B:comp-filter></B:filter></B:calendar-query>"
+        for t in [
+            ("<B:prop-filter name=\"SUMMARY\"><B:text-match>tea, C</B:text-match></B:prop-filter>", "p"),
+            ("<B:prop-filter name=\"SUMMARY\"><B:text-match collation=\"i;octet\">tea</B:text-match></B:prop-filter>", ""),
+            ("<B:prop-filter name=\"SUMMARY\"><B:text-match negate-condition=\"yes\">tea</B:text-match></B:prop-filter>", "o"),
+            ("<B:prop-filter name=\"ATTENDEE\"><B:is-not-defined/></B:prop-filter>", "o"),
+            ("<B:prop-filter name=\"ATTENDEE\"><B:param-filter name=\"PARTSTAT\"><B:text-match>TENTATIVE</B:text-match></B:param-filter></B:prop-filter>", "p"),
+            ("<B:comp-filter name=\"VALARM\"><B:time-range start=\"20261226T085900Z\" end=\"20261226T090100Z\"/></B:comp-filter>", "p"),
+            ("<B:comp-filter name=\"VALARM\"><B:is-not-defined/></B:comp-filter>", "o"),
+            ("<B:time-range start=\"20261227T000000Z\" end=\"20261228T000000Z\"/>", "p"),
+        ] {
+            let body = by("ann", "REPORT", "/ann/work/", [h("Depth", "1")], ask.replace("X", t.0)).body
+            assert "${t.0} ${if body.contains("/p.ics") { "p" } else { "" }}${if body.contains("/o.ics") { "o" } else { "" }}" == "${t.0} ${t.1}"
+        }
+        assert by("ann", "REPORT", "/ann/", [h("Depth", "1")], ask.replace("X", "")).body.contains("/ann/work/p.ics")
+        assert by("ann", "REPORT", "/ann/work/", [], ask.replace("X", "<B:prop-filter name=\"SUMMARY\"><B:text-match collation=\"i;klingon\">x</B:text-match></B:prop-filter>")).body.contains("<C:supported-collation/>")
+        let some = "<B:calendar-multiget $A><A:prop><B:calendar-data><B:comp name=\"VCALENDAR\"><B:comp name=\"VEVENT\"><B:prop name=\"SUMMARY\"/><B:prop name=\"UID\" novalue=\"yes\"/></B:comp></B:comp></B:calendar-data></A:prop><A:href>/ann/work/p.ics</A:href></B:calendar-multiget>"
+        assert by("ann", "REPORT", "/ann/work/", [], some).body.contains("<C:calendar-data>BEGIN:VCALENDAR&#13;\nBEGIN:VEVENT&#13;\nUID:&#13;\nSUMMARY:Tea\\, cake&#13;\nEND:VEVENT&#13;\nEND:VCALENDAR&#13;\n</C:calendar-data>")
+        let expand = some.replace("<B:comp name=\"VCALENDAR\"><B:comp name=\"VEVENT\"><B:prop name=\"SUMMARY\"/><B:prop name=\"UID\" novalue=\"yes\"/></B:comp></B:comp>", "<B:expand start=\"20261226T000000Z\" end=\"20270101T000000Z\"/>")
+        let two = by("ann", "REPORT", "/ann/work/", [], expand).body
+        assert two.contains("RECURRENCE-ID:20261226T100000Z") && two.contains("RECURRENCE-ID:20261227T100000Z") && !two.contains("RRULE")
+        assert by("ann", "PUT", "/ann/work/s.ics", [], ics("s", "Flood").replace("SUMMARY", "RRULE:FREQ=SECONDLY\r\nSUMMARY")).status == 201
+        assert by("ann", "REPORT", "/ann/work/", [], expand.replace("p.ics", "s.ics")).body.contains("<D:number-of-matches-within-limits/>")
+    }
+}
+
+test "reminders live in their own list, and events can move" {
+    provide { Calendars.Office } {
+        let task = ics("t", "Milk").replace("VEVENT", "VTODO").replace("DTEND", "DUE")
+        assert by("ann", "PUT", "/ann/work/t.ics", [], task).body.contains("<C:supported-calendar-component/>")
+        assert by("ann", "PUT", "/ann/todo/t.ics", [], task).status == 201
+        assert propfind_of("ann", "/ann/todo/t.ics", "<A:getcontenttype/>").contains("component=VTODO")
+        assert propfind_of("ann", "/ann/todo/", "<B:supported-calendar-component-set/>").contains("<C:comp name=\"VTODO\"/>")
+        assert by("ann", "MOVE", "/ann/todo/t.ics", [h("Destination", "/ann/work/t.ics")], "").status == 403
+        assert by("ann", "PUT", "/ann/work/a.ics", [], ics("a", "One")).status == 201
+        assert by("ann", "COPY", "/ann/work/a.ics", [h("Destination", "/ann/work/b.ics")], "").body.contains("no-uid-conflict")
+        assert by("ann", "MOVE", "/ann/work/a.ics", [h("Destination", "http://x.test/ann/work/b.ics"), h("Overwrite", "F")], "").status == 201
+        assert by("ann", "GET", "/ann/work/a.ics", [], "").status == 404
+        assert by("ann", "GET", "/ann/work/b.ics", [], "").body == ics("a", "One")
+        assert by("ann", "PUT", "/ann/work/c.ics", [], ics("c", "Two")).status == 201
+        assert by("ann", "MOVE", "/ann/work/c.ics", [h("Destination", "/ann/work/b.ics"), h("Overwrite", "F")], "").status == 412
+    }
+}
+
+test "a client that saw no inbox yet syncs the first invitation" {
+    provide { Calendars.Office } {
+        let empty = propfind_of("bob", "/bob/inbox/", "<A:sync-token/>")
+        let token = empty[(empty.find("<D:sync-token>") catch { NotFound => 0 }) + 14..(empty.find("</D:sync-token>") catch { NotFound => 0 })].clone()
+        let _ = by("ann", "PUT", "/ann/work/m.ics", [], meeting("m", "$NOON\r\n$BOTH", ""))
+        let news = by("bob", "REPORT", "/bob/inbox/", [], "<A:sync-collection $A><A:sync-token>$token</A:sync-token><A:sync-level>1</A:sync-level><A:prop><A:getetag/></A:prop></A:sync-collection>")
+        assert news.status == 207
+        assert news.body.contains("/bob/inbox/")
+    }
+}

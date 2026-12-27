@@ -1,0 +1,147 @@
+/// Request bodies as a tree with resolved namespaces, and the names used in both directions.
+namespace caldav
+
+/// `name` is prefixed the way [[OPEN]] declares it, whatever prefix the client chose: `D:prop`.
+/// Names from other namespaces are `{namespace}local`.
+priv struct Node {
+    name: str
+    attrs: Vec<(str, str)>
+    text: str
+    kids: Vec<Node>
+}
+
+priv struct Binding {
+    prefix: str
+    space: str
+    depth: u64
+}
+
+/// The namespaces every response body declares on its root element.
+priv const OPEN: str = " xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\" xmlns:S=\"http://calendarserver.org/ns/\" xmlns:A=\"http://apple.com/ns/ical/\">"
+
+priv const MAX_DEPTH: u64 = 64
+
+priv fn malformed() -> std.Malformed { std.Malformed { at: 0 } }
+
+priv fn known_name(space: str, local: str) -> str {
+    if space == "DAV:" { return "D:$local" }
+    if space == "urn:ietf:params:xml:ns:caldav" { return "C:$local" }
+    if space == "http://calendarserver.org/ns/" { return "S:$local" }
+    if space == "http://apple.com/ns/ical/" { return "A:$local" }
+    "{$space}$local"
+}
+
+priv fn resolve_name(spaces: Vec<Binding>, prefix: str, local: str) -> str fails { std.Malformed } {
+    let i = spaces.len()
+    while i > 0 {
+        i -= 1
+        if spaces[i].prefix == prefix { return known_name(spaces[i].space, local) }
+    }
+    if !prefix.is_empty() { fail malformed() }
+    known_name("", local)
+}
+
+/// The root element of `body`. No DTD is read and no entity beyond XML's own five is expanded.
+priv fn parse_xml(body: str) -> Node fails { std.Malformed } {
+    let s = xml.Scanner.new()
+    s.push(body)
+    s.finish()
+    let spaces: Vec<Binding> = []
+    let open: Vec<Node> = []
+    let root: Option<Node> = .None
+    loop {
+        let step = s.next() catch { _ => fail malformed() }
+        let .Token(token) = step else { break }
+        let buf = s.buffer()
+        if token.kind is .Text | .Cdata {
+            if open.is_empty() { continue }
+            let top = open.len() - 1
+            let raw = token.content(buf)
+            open[top].text.push(if token.kind is .Cdata { std.text.from_utf8_slice(raw)? } else { xml.decode(raw) })
+        }
+        if token.kind is .StartTag | .EmptyTag {
+            if root.is_some() || open.len() == MAX_DEPTH { fail malformed() }
+            let depth = open.len()
+            let attrs: Vec<(str, str)> = []
+            let rest = token.attrs(buf)
+            while rest.next(buf) is .Some(a) {
+                let local = std.text.from_utf8_slice(a.local(buf))?
+                let prefix = std.text.from_utf8_slice(a.prefix(buf))?
+                if prefix == "xmlns" {
+                    spaces.push(Binding { prefix: local, space: a.value(buf), depth })
+                } else if prefix.is_empty() && local == "xmlns" {
+                    spaces.push(Binding { prefix: "", space: a.value(buf), depth })
+                } else {
+                    attrs.push((local, a.value(buf)))
+                }
+            }
+            let name = resolve_name(spaces, std.text.from_utf8_slice(token.prefix(buf))?, std.text.from_utf8_slice(token.local(buf))?)?
+            open.push(Node { name, attrs, text: "", kids: [] })
+        }
+        if token.kind is .EndTag | .EmptyTag {
+            let node = open.pop() catch { _ => fail malformed() }
+            let name = resolve_name(spaces, std.text.from_utf8_slice(token.prefix(buf))?, std.text.from_utf8_slice(token.local(buf))?)?
+            if name != node.name { fail malformed() }
+            while !spaces.is_empty() && spaces[spaces.len() - 1].depth == open.len() { spaces.truncate(spaces.len() - 1) }
+            if open.is_empty() {
+                root = .Some(node)
+            } else {
+                let top = open.len() - 1
+                open[top].kids.push(node)
+            }
+        }
+    }
+    if !open.is_empty() { fail malformed() }
+    let .Some(found) = root else { fail malformed() }
+    found
+}
+
+priv fn kid(n: Node, name: str) -> Option<view Node> {
+    for k in n.kids {
+        if k.name == name { return .Some(k) }
+    }
+    .None
+}
+
+priv fn attr(n: Node, name: str) -> str {
+    for a in n.attrs {
+        if a.0 == name { return a.1.clone() }
+    }
+    ""
+}
+
+/// `text` safe to put between two tags.
+priv fn escaped(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    xml.escape_text(mut out, text)
+    out.to_str() ?? ""
+}
+
+/// `<name>inner</name>`, where `inner` is XML already.
+priv fn push_element(mut out: str, name: str, inner: str) {
+    let tag = name.clone()
+    let space: str = ""
+    if name.starts_with("{") {
+        let end = name.find("}") ?? 0
+        tag = "X:${name[end + 1..]}"
+        let uri = std.bytes.Bytes.new()
+        xml.escape_attr(mut uri, name[1..end])
+        space = " xmlns:X=\"${uri.to_str() ?? ""}\""
+    }
+    if inner.is_empty() {
+        out.push("<$tag$space/>")
+    } else {
+        out.push("<$tag$space>$inner</$tag>")
+    }
+}
+
+priv fn among(name: str, list: [str]) -> bool {
+    for x in list {
+        if x == name { return true }
+    }
+    false
+}
+
+priv fn add_all(mut out: Vec<str>, more: [str]) {
+    for x in more { out.push(x.clone()) }
+}

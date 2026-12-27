@@ -1,0 +1,8 @@
+Package {
+    name: "worker"
+    deps: [Dep { name: "caldav" }]
+    ffi: Ffi {
+        symbols: ["host_sql", "host_rows", "host_respond", "setup", "handle"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
+}

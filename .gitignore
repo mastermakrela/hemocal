@@ -1,0 +1,9 @@
+.blood/
+.wrangler/
+.dev.vars
+*.wasm
+dist/
+# How I run it myself, and recordings of my own calendar app.
+*.live.jsonc
+spike/
+node_modules/

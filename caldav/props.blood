@@ -1,0 +1,436 @@
+/// What each URL answers in a PROPFIND, and the multistatus bodies that carry it.
+namespace caldav
+
+/// The path of `parts` below the server's own.
+priv fn href_to(ctx: Context, parts: Vec<str>) -> str {
+    let out = ctx.base.clone()
+    for part in parts {
+        out.push("/")
+        std.url.encode_component(mut out, part)
+    }
+    out
+}
+
+priv fn home_href(ctx: Context, user: str) -> str { "${href_to(ctx, [user.clone()])}/" }
+
+priv fn calendar_href(ctx: Context, user: str, id: str) -> str { "${href_to(ctx, [user.clone(), id.clone()])}/" }
+
+priv fn event_href(p: Place, name: str) -> str {
+    let out = p.href.clone()
+    std.url.encode_component(mut out, name)
+    out
+}
+
+priv fn hashed(text: str) -> str {
+    let out: str = ""
+    std.text.push_hex_u64(mut out, std.hash.xxh64(text, 0), 16)
+    out
+}
+
+priv fn etag(ics: str) -> str { "\"${hashed(ics)}\"" }
+
+/// Changes whenever anything in the calendar does.
+priv fn version_of(p: Place) -> str needs { Calendars } {
+    if !p.calendar.version.is_empty() { return p.calendar.version.clone() }
+    let h = std.hash.Xxh64.new(0)
+    for e in Calendars.events(p.owner, p.calendar.id) {
+        h.update("${e.name.len()}:${e.name}${e.ics.len()}:${e.ics}")
+    }
+    let out: str = ""
+    std.text.push_hex_u64(mut out, h.finish(), 16)
+    out
+}
+
+priv const TOKEN: str = "urn:x-caldav:"
+
+/// The largest event file accepted, in bytes.
+priv const MAX_EVENT: u64 = 10_240_000
+
+priv const ALL: [str; 13] = [
+    "D:resourcetype", "D:displayname", "D:getetag", "D:getcontenttype", "D:getcontentlength",
+    "D:current-user-principal", "D:sync-token", "S:getctag", "C:supported-calendar-component-set",
+    "C:calendar-description", "C:calendar-timezone", "A:calendar-color", "A:calendar-order",
+]
+
+@derive(Copy, Eq, Show)
+priv enum Kind { Root, Home, Calendar, Event, Inbox, Outbox, Message }
+
+/// Something with a URL. Which of the fields below `href` mean anything depends on `kind`.
+priv struct Resource {
+    kind: Kind
+    href: str
+    person: Person
+    place: Place
+    event: Event
+}
+
+priv fn nowhere() -> Place { Place { owner: "", calendar: Calendar { id: "", name: "" }, href: "", mine: false, write: false } }
+
+priv fn resource(ctx: Context, kind: Kind, href: str) -> Resource {
+    Resource { kind, href: href.clone(), person: me(ctx), place: nowhere(), event: Event { name: "", ics: "" } }
+}
+
+priv fn home(ctx: Context, p: Person) -> Resource { Resource { person: p.clone(), ..resource(ctx, .Home, home_href(ctx, p.id)) } }
+
+priv fn calendar_at(ctx: Context, p: Place) -> Resource { Resource { place: p.clone(), ..resource(ctx, .Calendar, p.href) } }
+
+priv fn event_at(ctx: Context, p: Place, e: Event) -> Resource {
+    Resource { place: p.clone(), event: e.clone(), ..resource(ctx, if p.calendar.id == INBOX && social(ctx) { .Message } else { .Event }, event_href(p, e.name)) }
+}
+
+/// The version of an inbox that doesn't exist yet.
+const NO_INBOX: str = "none"
+
+/// The person's invitations. The layer has no such calendar until the first one arrives.
+priv fn inbox(ctx: Context) -> Place needs { Calendars } {
+    let c = Calendar { id: INBOX, name: "Inbox", components: [], version: NO_INBOX }
+    for x in Calendars.calendars(ctx.user) {
+        if x.id == INBOX { c = x.clone() }
+    }
+    own_place(ctx, c)
+}
+
+/// What is at a path, or the reason the person can't see it.
+priv fn find(ctx: Context, at: Vec<str>) -> Resource needs { Calendars } fails { Stop } {
+    if at.is_empty() { return resource(ctx, .Root, "${ctx.base}/") }
+    if at.len() == 1 {
+        let .Some(p) = person_of(ctx, at[0]) else { fail stop(403, "Not your calendars") }
+        return home(ctx, p)
+    }
+    if social(ctx) && at[0] == ctx.user && (at[1] == INBOX || at[1] == OUTBOX) {
+        let box = inbox(ctx)
+        if at[1] == OUTBOX && at.len() == 2 { return resource(ctx, .Outbox, calendar_href(ctx, ctx.user, OUTBOX)) }
+        if at.len() == 2 { return Resource { place: box, ..resource(ctx, .Inbox, box.href) } }
+        let .Some(e) = event_in(box, at[2]) else { fail stop(404, "No such message") }
+        return event_at(ctx, box, e)
+    }
+    let p = need_place(ctx, at)?
+    if at.len() == 2 { return calendar_at(ctx, p) }
+    let .Some(e) = event_in(p, at[2]) else { fail stop(404, "No such event") }
+    event_at(ctx, p, e)
+}
+
+/// What a PROPFIND with `Depth: 1` lists below `r`.
+priv fn inside(ctx: Context, r: Resource) -> Vec<Resource> needs { Calendars } {
+    let out: Vec<Resource> = []
+    match r.kind {
+        .Root => { out.push(home(ctx, me(ctx))) },
+        .Home => {
+            if r.person.id != ctx.user { return out }
+            for p in places(ctx) { out.push(calendar_at(ctx, p)) }
+            if social(ctx) {
+                let box = inbox(ctx)
+                out.push(Resource { place: box, ..resource(ctx, .Inbox, box.href) })
+                out.push(resource(ctx, .Outbox, calendar_href(ctx, ctx.user, OUTBOX)))
+            }
+        },
+        .Calendar | .Inbox => {
+            for e in events_in(r.place) { out.push(event_at(ctx, r.place, e)) }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn link(target: str) -> Option<str> { .Some("<D:href>${escaped(target)}</D:href>") }
+
+priv fn elements(names: Vec<str>, around: str) -> str {
+    let out: str = ""
+    for n in names {
+        if around.is_empty() { push_element(mut out, n, "") } else { push_element(mut out, around, "<$n/>") }
+    }
+    out
+}
+
+/// What the person asking may do with `r`.
+priv fn rights(ctx: Context, r: Resource) -> Vec<str> {
+    let own: Vec<str> = ["D:read", "D:read-acl", "D:read-current-user-privilege-set", "C:read-free-busy"]
+    let edit: Vec<str> = ["D:write", "D:write-properties", "D:write-content", "D:bind", "D:unbind"]
+    match r.kind {
+        .Root => ["D:read"],
+        .Home if r.person.id != ctx.user => ["D:read"],
+        .Calendar | .Event => {
+            let out: Vec<str> = ["D:read", "C:read-free-busy", "D:read-current-user-privilege-set"]
+            if r.place.mine { out.push("D:read-acl") }
+            if r.place.write { add_all(mut out, edit) } else if r.kind is .Calendar && social(ctx) { out.push("D:write-properties") }
+            if r.place.mine && social(ctx) { out.push("D:write-acl") }
+            out
+        },
+        .Outbox => {
+            add_all(mut own, ["C:schedule-send", "C:schedule-send-invite", "C:schedule-send-reply", "C:schedule-send-freebusy"])
+            own
+        },
+        .Inbox => {
+            add_all(mut own, ["D:write-properties", "D:unbind", "C:schedule-deliver", "C:schedule-deliver-invite", "C:schedule-deliver-reply", "C:schedule-query-freebusy"])
+            own
+        },
+        _ => {
+            add_all(mut own, edit)
+            own
+        },
+    }
+}
+
+priv fn ace(who: str, grants: Vec<str>, protected: bool) -> str {
+    "<D:ace><D:principal>$who</D:principal><D:grant>${elements(grants, "D:privilege")}</D:grant>${if protected { "<D:protected/>" } else { "" }}</D:ace>"
+}
+
+priv fn acl(ctx: Context, r: Resource) -> str {
+    let owner = if r.kind is .Calendar | .Event { r.place.owner.clone() } else { r.person.id.clone() }
+    let out = ace("<D:href>${escaped(home_href(ctx, owner))}</D:href>", ["D:all"], true)
+    if r.kind is .Inbox { out.push(ace("<D:authenticated/>", ["C:schedule-deliver"], true)) }
+    if r.kind is .Home { out.push(ace("<D:authenticated/>", ["D:read"], true)) }
+    for s in r.place.calendar.shares {
+        out.push(ace("<D:href>${escaped(home_href(ctx, s.user))}</D:href>", if s.write { ["D:read", "D:write"] } else { ["D:read"] }, false))
+    }
+    out
+}
+
+priv fn supported(name: str, about: str, inner: str) -> str {
+    "<D:supported-privilege><D:privilege><$name/></D:privilege><D:description xml:lang=\"en\">$about</D:description>$inner</D:supported-privilege>"
+}
+
+priv fn supported_privileges(kind: Kind) -> str {
+    let read = supported("D:read", "Read", supported("C:read-free-busy", "See busy times", ""))
+    let write = supported("D:write", "Write", "${supported("D:write-properties", "Change properties", "")}${supported("D:write-content", "Change content", "")}${supported("D:bind", "Add", "")}${supported("D:unbind", "Remove", "")}")
+    let more = match kind {
+        .Inbox => supported("C:schedule-deliver", "Deliver", "${supported("C:schedule-deliver-invite", "Deliver invitations", "")}${supported("C:schedule-deliver-reply", "Deliver replies", "")}${supported("C:schedule-query-freebusy", "Ask for busy times", "")}"),
+        .Outbox => supported("C:schedule-send", "Send", "${supported("C:schedule-send-invite", "Send invitations", "")}${supported("C:schedule-send-reply", "Send replies", "")}${supported("C:schedule-send-freebusy", "Ask for busy times", "")}"),
+        _ => "",
+    }
+    supported("D:all", "Everything", "$read$write${supported("D:read-acl", "See who has access", "")}${supported("D:write-acl", "Share", "")}${supported("D:read-current-user-privilege-set", "See own access", "")}$more")
+}
+
+priv fn reports(kind: Kind) -> str {
+    let names: Vec<str> = match kind {
+        .Calendar => ["D:sync-collection", "C:calendar-multiget", "C:calendar-query", "C:free-busy-query"],
+        .Inbox => ["D:sync-collection", "C:calendar-multiget", "C:calendar-query"],
+        .Home => ["C:calendar-multiget", "C:calendar-query", "C:free-busy-query"],
+        _ => [],
+    }
+    add_all(mut names, ["D:expand-property", "D:principal-property-search", "D:principal-search-property-set", "D:principal-match", "D:acl-principal-prop-set", "S:calendarserver-principal-search"])
+    let out: str = ""
+    for r in names { out.push("<D:supported-report><D:report><$r/></D:report></D:supported-report>") }
+    out
+}
+
+/// Properties of every URL.
+priv fn shared_prop(ctx: Context, r: Resource, name: str) -> Option<str> {
+    match name {
+        "D:current-user-principal" => link(home_href(ctx, ctx.user)),
+        "D:principal-collection-set" => link("${ctx.base}/"),
+        "D:current-user-privilege-set" => .Some(elements(rights(ctx, r), "D:privilege")),
+        "D:supported-report-set" => .Some(reports(r.kind)),
+        "D:owner" => link(home_href(ctx, if r.kind is .Calendar | .Event { r.place.owner } else { r.person.id })),
+        "D:group" | "D:inherited-acl-set" if social(ctx) => .Some(""),
+        "D:supported-privilege-set" if social(ctx) => .Some(supported_privileges(r.kind)),
+        "D:acl-restrictions" if social(ctx) => .Some("<D:grant-only/><D:no-invert/>"),
+        // Who else has access is the owner's business.
+        "D:acl" if social(ctx) && (r.person.id == ctx.user && (r.place.mine || !(r.kind is .Calendar | .Event))) => .Some(acl(ctx, r)),
+        _ => .None,
+    }
+}
+
+/// `/{user}/` is both the principal and the collection of its calendars.
+priv fn home_prop(ctx: Context, p: Person, name: str) -> Option<str> {
+    let href = home_href(ctx, p.id)
+    let addresses: str = ""
+    match name {
+        "D:resourcetype" => .Some("<D:principal/><D:collection/>"),
+        "D:displayname" => .Some(escaped(p.name)),
+        "D:principal-URL" | "C:calendar-home-set" => link(href),
+        "C:calendar-user-address-set" => {
+            for e in p.emails { push_element(mut addresses, "D:href", escaped("mailto:$e")) }
+            push_element(mut addresses, "D:href", escaped(href))
+            .Some(addresses)
+        },
+        "S:email-address-set" if social(ctx) => {
+            for e in p.emails { push_element(mut addresses, "S:email-address", escaped(e)) }
+            .Some(addresses)
+        },
+        "C:calendar-user-type" if social(ctx) => .Some(escaped(p.kind)),
+        "C:schedule-inbox-URL" if social(ctx) && p.id == ctx.user => link(calendar_href(ctx, p.id, INBOX)),
+        "C:schedule-outbox-URL" if social(ctx) && p.id == ctx.user => link(calendar_href(ctx, p.id, OUTBOX)),
+        "D:alternate-URI-set" | "D:group-member-set" | "D:group-membership" if social(ctx) => .Some(""),
+        _ => .None,
+    }
+}
+
+/// A value the client may have never set.
+priv fn stored(value: str) -> Option<str> {
+    if value.is_empty() { .None } else { .Some(escaped(value)) }
+}
+
+priv fn component_set(names: [str]) -> str {
+    let out: str = ""
+    for n in names { out.push("<C:comp name=\"${escaped(n)}\"/>") }
+    out
+}
+
+/// Who a calendar is shared with, in Apple's words.
+priv fn invite(ctx: Context, p: Place) -> str {
+    let out: str = ""
+    if person_of(ctx, p.owner) is .Some(owner) {
+        out.push("<S:organizer><D:href>${escaped(address_of(ctx, owner))}</D:href><S:common-name>${escaped(owner.name)}</S:common-name></S:organizer>")
+    }
+    for s in p.calendar.shares {
+        let .Some(who) = person_of(ctx, s.user) else { continue }
+        out.push("<S:user><D:href>${escaped(address_of(ctx, who))}</D:href><S:common-name>${escaped(who.name)}</S:common-name><S:invite-accepted/><S:access>${if s.write { "<S:read-write/>" } else { "<S:read/>" }}</S:access></S:user>")
+    }
+    out
+}
+
+/// How invitations write this person.
+priv fn address_of(ctx: Context, p: Person) -> str {
+    if p.emails.is_empty() { home_href(ctx, p.id) } else { "mailto:${p.emails[0]}" }
+}
+
+priv fn calendar_prop(ctx: Context, p: Place, name: str) -> Option<str> needs { Calendars } {
+    let c = p.calendar.clone()
+    match name {
+        "D:resourcetype" => .Some("<D:collection/><C:calendar/>${if !p.mine { "<S:shared/>" } else if c.shares.is_empty() { "" } else { "<S:shared-owner/>" }}"),
+        "D:displayname" => .Some(escaped(c.name)),
+        "D:sync-token" => .Some(escaped("$TOKEN${version_of(p)}")),
+        "S:getctag" => .Some(escaped(version_of(p))),
+        "C:supported-calendar-component-set" => .Some(component_set(c.components)),
+        "C:supported-calendar-data" => .Some("<C:calendar-data content-type=\"text/calendar\" version=\"2.0\"/>"),
+        "C:supported-collation-set" => .Some("<C:supported-collation>i;ascii-casemap</C:supported-collation><C:supported-collation>i;octet</C:supported-collation>"),
+        "C:max-resource-size" => .Some("$MAX_EVENT"),
+        "C:calendar-description" => stored(c.description),
+        "C:calendar-timezone" => stored(c.timezone),
+        "C:schedule-calendar-transp" if social(ctx) => .Some(if c.transparent { "<C:transparent/>" } else { "<C:opaque/>" }),
+        "S:allowed-sharing-modes" if social(ctx) && p.mine => .Some("<S:can-be-shared/>"),
+        "S:invite" if social(ctx) && (p.mine || !c.shares.is_empty()) => .Some(invite(ctx, p)),
+        "S:shared-url" if !p.mine => link(calendar_href(ctx, p.owner, c.id)),
+        "A:calendar-color" => stored(c.color),
+        "A:calendar-order" => stored(c.order),
+        _ => .None,
+    }
+}
+
+priv fn event_prop(ctx: Context, r: Resource, want: Want, name: str) -> Option<str> {
+    let ics = r.event.ics
+    match name {
+        "D:resourcetype" => .Some(""),
+        "D:getetag" => .Some(escaped(etag(ics))),
+        "D:getcontenttype" => .Some("text/calendar; charset=utf-8; component=${kind_in(ics)}"),
+        "D:getcontentlength" => .Some("${ics.len()}"),
+        "C:calendar-data" => {
+            if want.data is .Some(n) { .Some(escaped(part_of(n, ics, want.floating) ?? "")) } else { .Some(escaped(ics)) }
+        },
+        "C:schedule-tag" if social(ctx) && r.kind is .Event => .Some(escaped(schedule_tag(ctx, r.place, ics) ?? return .None)),
+        _ => .None,
+    }
+}
+
+/// What the file is about, without reading all of it.
+priv fn kind_in(ics: str) -> str {
+    for kind in ["VEVENT", "VTODO", "VJOURNAL", "VFREEBUSY"] {
+        if ics.contains("BEGIN:$kind") { return kind.clone() }
+    }
+    "VEVENT"
+}
+
+priv fn value_of(ctx: Context, r: Resource, want: Want, name: str) -> Option<str> needs { Calendars } {
+    let own: Option<str> = match r.kind {
+        .Root => if name == "D:resourcetype" { .Some("<D:collection/>") } else { .None },
+        .Home => home_prop(ctx, r.person, name),
+        .Calendar => calendar_prop(ctx, r.place, name),
+        .Event | .Message => event_prop(ctx, r, want, name),
+        .Inbox => match name {
+            "D:resourcetype" => .Some("<D:collection/><C:schedule-inbox/>"),
+            "C:schedule-default-calendar-URL" => {
+                let .Some(c) = default_calendar(ctx.user, "VEVENT") else { return .None }
+                link(calendar_href(ctx, ctx.user, c.id))
+            },
+            "D:displayname" | "D:sync-token" | "S:getctag" | "C:supported-calendar-data" | "C:max-resource-size" => calendar_prop(ctx, r.place, name),
+            "C:supported-calendar-component-set" => .Some(component_set(KINDS)),
+            _ => .None,
+        },
+        .Outbox => match name {
+            "D:resourcetype" => .Some("<D:collection/><C:schedule-outbox/>"),
+            "D:displayname" => .Some("Outbox"),
+            "C:supported-calendar-component-set" => .Some(component_set(KINDS)),
+            "C:supported-calendar-data" | "C:max-resource-size" => calendar_prop(ctx, r.place, name),
+            _ => .None,
+        },
+    }
+    if own.is_some() { return own }
+    shared_prop(ctx, r, name)
+}
+
+/// The kinds of component a calendar may be asked to hold.
+priv const KINDS: [str; 4] = ["VEVENT", "VTODO", "VJOURNAL", "VFREEBUSY"]
+
+/// The properties a request asks for.
+priv struct Want {
+    names: Vec<str>
+    /// Leave out the ones that don't exist instead of answering 404 for each.
+    brief: bool
+    /// Answer with names only.
+    bare: bool = false
+    /// The `calendar-data` element, which can ask for parts of the file.
+    data: Option<Node> = .None
+    /// The `VTIMEZONE` file for times without a zone.
+    floating: str = ""
+}
+
+priv fn want_all() -> Want {
+    let names: Vec<str> = []
+    for n in ALL { names.push(n.clone()) }
+    Want { names, brief: true }
+}
+
+/// Reads the `prop`, `allprop` or `propname` inside `parent`.
+priv fn want_of(req: Request, parent: Node) -> Want {
+    if kid(parent, "D:prop") is .Some(prop) {
+        let names: Vec<str> = []
+        for p in prop.kids { names.push(p.name.clone()) }
+        let brief = req.header("brief") == "t" || req.header("prefer").contains("return=minimal")
+        let data: Option<Node> = .None
+        if kid(prop, "C:calendar-data") is .Some(n) { data = .Some(n.to_owned()) }
+        return Want { names, brief, data }
+    }
+    Want { bare: kid(parent, "D:propname").is_some(), ..want_all() }
+}
+
+priv fn reason(status: u64) -> str {
+    match status {
+        200 => "OK",
+        403 => "Forbidden",
+        404 => "Not Found",
+        424 => "Failed Dependency",
+        _ => "",
+    }
+}
+
+/// `inner` is the `prop` content the status applies to.
+priv fn push_propstat(mut out: str, inner: str, status: u64) {
+    out.push("<D:propstat><D:prop>$inner</D:prop><D:status>HTTP/1.1 $status ${reason(status)}</D:status></D:propstat>")
+}
+
+priv fn push_resource(mut out: str, ctx: Context, r: Resource, want: Want) needs { Calendars } {
+    let found: str = ""
+    let missing: str = ""
+    for n in want.names {
+        if value_of(ctx, r, want, n) is .Some(v) {
+            push_element(mut found, n, if want.bare { "" } else { v })
+        } else {
+            push_element(mut missing, n, "")
+        }
+    }
+    push_response(mut out, r.href, found, if want.brief { "" } else { missing })
+}
+
+/// `found` and `missing` are the `prop` content for each status.
+priv fn push_response(mut out: str, href: str, found: str, missing: str) {
+    out.push("<D:response><D:href>${escaped(href)}</D:href>")
+    if !found.is_empty() || missing.is_empty() { push_propstat(mut out, found, 200) }
+    if !missing.is_empty() { push_propstat(mut out, missing, 404) }
+    out.push("</D:response>")
+}
+
+/// A member that isn't there, or isn't any more.
+priv fn push_gone(mut out: str, href: str) {
+    out.push("<D:response><D:href>${escaped(href)}</D:href><D:status>HTTP/1.1 404 Not Found</D:status></D:response>")
+}

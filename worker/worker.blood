@@ -1,0 +1,177 @@
+/// The library on a Cloudflare Durable Object: calendars in its SQLite database, users from a secret.
+namespace worker
+
+/// What `index.js` provides.
+extern service Js {
+    /// Runs `{"sql","args"}` and returns the size of the rows it keeps for `rows`.
+    fn sql(statement: [u8]) -> u32 = "host_sql"
+    fn rows(mut out: [u8]) = "host_rows"
+    fn respond(response: [u8]) = "host_respond"
+}
+
+@derive(std.Json)
+priv struct Statement {
+    sql: str
+    args: Vec<str>
+}
+
+/// One entry of the `CALDAV_USERS` secret.
+@derive(std.Json)
+priv struct User {
+    id: str
+    password: str
+    name: str = ""
+    emails: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct Input {
+    request: caldav.Request
+    users: Vec<User>
+    now: i64
+}
+
+/// Runs one statement. Every column comes back as text.
+priv fn run(sql: str, args: Vec<str>) -> Vec<Vec<str>> needs { Js } {
+    let size = Js.sql(std.json.encode(Statement { sql: sql.clone(), args: args.clone() }))
+    let bytes = Vec.filled<u8>(size.to_u64(), 0)
+    Js.rows(mut bytes)
+    let rows = try std.json.decode<Vec<Vec<str>>>(std.text.from_utf8_lossy(bytes))
+    // Stop here rather than report an empty calendar, which clients would copy.
+    assert rows.is_ok()
+    rows.ok() ?? []
+}
+
+/// Runs a statement for its effect.
+priv fn write(sql: str, args: Vec<str>) needs { Js } {
+    let _ = run(sql, args)
+}
+
+/// Creates the tables, and the first calendars of everyone who has none yet. `users` is `CALDAV_USERS`.
+@export("setup")
+pub fn setup(users: [u8]) needs { Js } {
+    // `seq` only grows, across all calendars, so no version is ever used twice.
+    write("CREATE TABLE IF NOT EXISTS state (seq INTEGER NOT NULL)", [])
+    write("CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY)", [])
+    write("CREATE TABLE IF NOT EXISTS calendars (owner TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL, components TEXT NOT NULL, color TEXT NOT NULL, description TEXT NOT NULL, position TEXT NOT NULL, timezone TEXT NOT NULL, transparent INTEGER NOT NULL, shares TEXT NOT NULL, created INTEGER NOT NULL, version INTEGER NOT NULL, PRIMARY KEY (owner, id))", [])
+    write("CREATE TABLE IF NOT EXISTS events (owner TEXT NOT NULL, calendar TEXT NOT NULL, name TEXT NOT NULL, ics TEXT NOT NULL, version INTEGER NOT NULL, deleted INTEGER NOT NULL, PRIMARY KEY (owner, calendar, name))", [])
+    if run("SELECT seq FROM state", []).is_empty() { write("INSERT INTO state VALUES (1)", []) }
+    let list = (try std.json.decode<Vec<User>>(std.text.from_utf8_lossy(users))).ok() ?? []
+    for u in list {
+        if run("INSERT OR IGNORE INTO users VALUES (?) RETURNING id", [u.id.clone()]).is_empty() { continue }
+        put_calendar(u.id, caldav.Calendar { id: "calendar", name: "Calendar" })
+        put_calendar(u.id, caldav.Calendar { id: "reminders", name: "Reminders", components: ["VTODO"] })
+    }
+}
+
+priv fn next_version() -> str needs { Js } { run("UPDATE state SET seq = seq + 1 RETURNING seq", [])[0][0].clone() }
+
+priv fn put_calendar(owner: str, c: caldav.Calendar) needs { Js } {
+    write("INSERT INTO calendars VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11) ON CONFLICT (owner, id) DO UPDATE SET name = ?3, components = ?4, color = ?5, description = ?6, position = ?7, timezone = ?8, transparent = ?9, shares = ?10, version = ?11", [owner.clone(), c.id.clone(), c.name.clone(), std.json.encode(c.components), c.color.clone(), c.description.clone(), c.order.clone(), c.timezone.clone(), if c.transparent { "1" } else { "0" }, std.json.encode(c.shares), next_version()])
+}
+
+/// Marks the calendar as changed and returns its new version.
+priv fn bump(owner: str, calendar: str) -> str needs { Js } {
+    let seq = next_version()
+    write("UPDATE calendars SET version = ? WHERE owner = ? AND id = ?", [seq.clone(), owner.clone(), calendar.clone()])
+    seq
+}
+
+/// The largest value a Durable Object stores is 2 MB.
+priv const MAX_ROW: u64 = 1_900_000
+
+priv layer caldav.Calendars.Sqlite(users: Vec<User>): caldav.Calendars needs { Js } {
+    fn login(user: str, password: str) -> bool {
+        let good = false
+        for u in users {
+            if u.id == user && !u.password.is_empty() && std.crypto.ct_eq(password, u.password) { good = true }
+        }
+        good
+    }
+
+    // Alone there is nobody to share with, and the calendar app sends invitations itself.
+    fn people() -> Vec<caldav.Person> {
+        let out: Vec<caldav.Person> = []
+        if users.len() < 2 { return out }
+        for u in users { out.push(caldav.Person { id: u.id.clone(), name: if u.name.is_empty() { u.id.clone() } else { u.name.clone() }, emails: u.emails.clone() }) }
+        out
+    }
+
+    fn calendars(user: str) -> Vec<caldav.Calendar> {
+        let out: Vec<caldav.Calendar> = []
+        for r in run("SELECT id, name, components, color, description, position, timezone, transparent, shares, version FROM calendars WHERE owner = ? ORDER BY created", [user.clone()]) {
+            out.push(caldav.Calendar {
+                id: r[0].clone()
+                name: r[1].clone()
+                components: stored(try std.json.decode<Vec<str>>(r[2]))
+                color: r[3].clone()
+                description: r[4].clone()
+                order: r[5].clone()
+                timezone: r[6].clone()
+                transparent: r[7] == "1"
+                shares: stored(try std.json.decode<Vec<caldav.Share>>(r[8]))
+                version: r[9].clone()
+            })
+        }
+        out
+    }
+
+    fn events(user: str, calendar: str) -> Vec<caldav.Event> {
+        let out: Vec<caldav.Event> = []
+        for r in run("SELECT name, ics FROM events WHERE owner = ? AND calendar = ? AND deleted = 0", [user.clone(), calendar.clone()]) {
+            out.push(caldav.Event { name: r[0].clone(), ics: r[1].clone() })
+        }
+        out
+    }
+
+    fn event(user: str, calendar: str, name: str) -> Option<caldav.Event> {
+        for r in run("SELECT ics FROM events WHERE owner = ? AND calendar = ? AND name = ? AND deleted = 0", [user.clone(), calendar.clone(), name.clone()]) {
+            return .Some(caldav.Event { name: name.clone(), ics: r[0].clone() })
+        }
+        .None
+    }
+
+    fn save(user: str, calendar: str, event: caldav.Event) fails { caldav.Refused } {
+        if event.ics.len() > MAX_ROW { fail caldav.Refused {} }
+        let version = bump(user, calendar)
+        write("INSERT OR REPLACE INTO events VALUES (?, ?, ?, ?, ?, 0)", [user.clone(), calendar.clone(), event.name.clone(), event.ics.clone(), version])
+    }
+
+    // The row stays as a marker, so that clients that sync later hear about it.
+    fn delete(user: str, calendar: str, name: str) fails { caldav.Refused } {
+        let version = bump(user, calendar)
+        write("UPDATE events SET ics = '', version = ?, deleted = 1 WHERE owner = ? AND calendar = ? AND name = ?", [version, user.clone(), calendar.clone(), name.clone()])
+    }
+
+    fn changes(user: str, calendar: str, version: str) -> Option<caldav.Changes> {
+        // Not a number, or from before this calendar was created: the client starts over.
+        let since = std.num.parse_i64(version) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        if run("SELECT 1 FROM calendars WHERE owner = ? AND id = ? AND created <= ? AND version >= ?", [user.clone(), calendar.clone(), "$since", "$since"]).is_empty() { return .None }
+        let out = caldav.Changes { changed: [], removed: [] }
+        for r in run("SELECT name, deleted FROM events WHERE owner = ? AND calendar = ? AND version > ?", [user.clone(), calendar.clone(), "$since"]) {
+            if r[1] == "0" { out.changed.push(r[0].clone()) } else { out.removed.push(r[0].clone()) }
+        }
+        .Some(out)
+    }
+
+    fn save_calendar(user: str, c: caldav.Calendar) fails { caldav.Refused } { put_calendar(user, c) }
+
+    fn delete_calendar(user: str, calendar: str) fails { caldav.Refused } {
+        write("DELETE FROM events WHERE owner = ? AND calendar = ?", [user.clone(), calendar.clone()])
+        write("DELETE FROM calendars WHERE owner = ? AND id = ?", [user.clone(), calendar.clone()])
+    }
+}
+
+/// A list this file wrote itself. Stop rather than go on without it: an empty one would be saved back.
+priv fn stored<T>(move read: Result<Vec<T>, std.json.Bad>) -> Vec<T> {
+    assert read.is_ok()
+    read.ok() ?? []
+}
+
+@export("handle")
+pub fn handle(input: [u8]) needs { Js } {
+    let .Ok(i) = try std.json.decode<Input>(std.text.from_utf8_lossy(input)) else { return }
+    provide { caldav.Calendars.Sqlite(i.users) } {
+        Js.respond(std.json.encode(caldav.handle(i.request, caldav.Options { now: i.now })))
+    }
+}

@@ -1,0 +1,223 @@
+/// The `REPORT` method.
+namespace caldav
+
+/// The largest answer to a query, in bytes. Expanding can turn a small file into a huge one.
+priv const MAX_ANSWER: u64 = 30_000_000
+
+priv fn report(req: Request, ctx: Context, at: Vec<str>) -> Response needs { Calendars } fails { Stop } {
+    let root = parse_xml(req.body) catch { _ => fail stop(400, "The body isn't valid XML") }
+    let r = find(ctx, at)?
+    let want = want_of(req, root)
+    if want.data is .Some(d) {
+        let kind = attr(d, "content-type")
+        let version = attr(d, "version")
+        if !(kind.is_empty() || kind == "text/calendar") || !(version.is_empty() || version == "2.0") { fail broken(403, "C:supported-calendar-data", "") }
+        for k in d.kids {
+            if among(k.name, ["C:expand", "C:limit-recurrence-set", "C:limit-freebusy-set"]) && range_of(k).is_none() { fail broken(403, "C:valid-filter", "") }
+        }
+    }
+    let out = "<D:multistatus$OPEN"
+    let holds = r.kind is .Calendar | .Inbox
+    match root.name {
+        "D:sync-collection" if holds => sync(mut out, ctx, r.place, root, want)?,
+        "C:calendar-multiget" if holds || r.kind is .Home | .Event | .Message => multiget(mut out, ctx, r, root, want)?,
+        "C:calendar-query" if holds || r.kind is .Home | .Event | .Message => query(mut out, ctx, r, root, want)?,
+        "C:free-busy-query" if r.kind is .Calendar | .Home => { return busy_report(ctx, r, root)? },
+        "D:expand-property" => push_expanded(mut out, ctx, r, root.kids, 0),
+        "D:principal-match" => {
+            for p in ctx.people {
+                if p.id == ctx.user { push_resource(mut out, ctx, home(ctx, p), want) }
+            }
+        },
+        "D:principal-property-search" | "S:calendarserver-principal-search" => {
+            for p in ctx.people {
+                if found_by(ctx, p, root) { push_resource(mut out, ctx, home(ctx, p), want) }
+            }
+        },
+        "D:acl-principal-prop-set" => {
+            if value_of(ctx, r, want, "D:acl").is_none() { fail broken(403, "D:need-privileges", "<D:resource><D:href>${escaped(r.href)}</D:href><D:privilege><D:read-acl/></D:privilege></D:resource>") }
+            for p in ctx.people {
+                if p.id == ctx.user || r.place.calendar.shares.any({ s => s.user == p.id }) { push_resource(mut out, ctx, home(ctx, p), want) }
+            }
+        },
+        "D:principal-search-property-set" => {
+            let list: str = ""
+            for x in [("D:displayname", "Name"), ("S:email-address-set", "Email"), ("C:calendar-user-address-set", "Calendar address"), ("C:calendar-user-type", "Kind")] {
+                list.push("<D:principal-search-property><D:prop><${x.0}/></D:prop><D:description xml:lang=\"en\">${x.1}</D:description></D:principal-search-property>")
+            }
+            return xml_response(200, "<D:principal-search-property-set$OPEN$list</D:principal-search-property-set>")
+        },
+        _ => { fail broken(403, "D:supported-report", "") },
+    }
+    out.push("</D:multistatus>")
+    xml_response(207, out)
+}
+
+/// RFC 6578. The token is the calendar's version when the client last asked.
+priv fn sync(mut out: str, ctx: Context, p: Place, root: Node, want: Want) needs { Calendars } fails { Stop } {
+    let now = version_of(p)
+    let token: str = ""
+    if kid(root, "D:sync-token") is .Some(n) { token = n.text.trim() }
+    if token.is_empty() || token == "$TOKEN$NO_INBOX" {
+        for e in events_in(p) { push_resource(mut out, ctx, event_at(ctx, p, e), want) }
+    } else {
+        if !token.starts_with(TOKEN) { fail broken(403, "D:valid-sync-token", "") }
+        let since = token[TOKEN.len()..].clone()
+        if since != now {
+            let .Some(delta) = Calendars.changes(p.owner, p.calendar.id, since) else { fail broken(403, "D:valid-sync-token", "") }
+            for name in delta.changed {
+                if event_in(p, name) is .Some(e) { push_resource(mut out, ctx, event_at(ctx, p, e), want) }
+            }
+            for name in delta.removed { push_gone(mut out, event_href(p, name)) }
+        }
+    }
+    push_element(mut out, "D:sync-token", escaped("$TOKEN$now"))
+}
+
+/// Pushes the event, unless expanding it takes the answer over its limit.
+priv fn push_found(mut out: str, ctx: Context, p: Place, e: Event, want: Want) needs { Calendars } fails { Stop } {
+    let heavy = false
+    if want.data is .Some(d) { heavy = kid(d, "C:expand").is_some() }
+    if heavy {
+        if want.data is .Some(d) {
+            if part_of(d, e.ics, want.floating).is_none() { fail broken(403, "D:number-of-matches-within-limits", "") }
+        }
+        if out.len() > MAX_ANSWER { fail broken(403, "D:number-of-matches-within-limits", "") }
+    }
+    push_resource(mut out, ctx, event_at(ctx, p, e), want)
+}
+
+priv fn multiget(mut out: str, ctx: Context, r: Resource, root: Node, want: Want) needs { Calendars } fails { Stop } {
+    // Nearly always every event is in the same calendar, so that one is read once.
+    let events: Map<str, Event> = Map.new()
+    let p = r.place.clone()
+    for h in root.kids {
+        if h.name != "D:href" { continue }
+        let at = path_in(ctx, h.text) ?? []
+        if at.len() == 3 && calendar_href(ctx, at[0], at[1]) != p.href || events.len() == 0 && at.len() == 3 {
+            p = if at[0] == ctx.user && at[1] == INBOX && social(ctx) { inbox(ctx) } else { find_place(ctx, at[0], at[1]) ?? nowhere() }
+            events = Map.new()
+            if !p.href.is_empty() {
+                for e in events_in(p) { events.insert(e.name.clone(), e.clone()) }
+            }
+        }
+        if at.len() == 3 {
+            if events.get_view(at[2]) is .Some(e) {
+                push_found(mut out, ctx, p, e, Want { floating: p.calendar.timezone.clone(), ..want.clone() })?
+                continue
+            }
+        }
+        push_gone(mut out, h.text.trim())
+    }
+}
+
+/// The calendars, or the one event, that a report on `r` is about.
+priv fn scope(ctx: Context, r: Resource) -> Vec<Place> needs { Calendars } {
+    if r.kind is .Home { return if r.person.id == ctx.user { places(ctx) } else { [] } }
+    [r.place.clone()]
+}
+
+/// RFC 4791 §7.8.
+priv fn query(mut out: str, ctx: Context, r: Resource, root: Node, want: Want) needs { Calendars } fails { Stop } {
+    let .Some(filter) = kid(root, "C:filter") else { fail broken(403, "C:valid-filter", "") }
+    if filter_fault(filter) is .Some(rule) { fail broken(403, rule, "") }
+    let zone: str = ""
+    if kid(root, "C:timezone") is .Some(t) {
+        zone = t.text.clone()
+        if (try parse_ics(zone)).ok() is .None { fail broken(403, "C:valid-calendar-data", "") }
+    }
+    for p in scope(ctx, r) {
+        let floating = if zone.is_empty() { p.calendar.timezone.clone() } else { zone.clone() }
+        let here = Want { floating: floating.clone(), ..want.clone() }
+        let events: Vec<Event> = if r.kind is .Event | .Message { [r.event.clone()] } else { events_in(p) }
+        for e in events {
+            let file = parse_ics(e.ics) catch { std.Malformed { .. } => continue }
+            if passes(filter, file, floating) { push_found(mut out, ctx, p, e, here)? }
+        }
+    }
+}
+
+/// RFC 4791 §7.10: when the events in `r` take place, and nothing else about them.
+priv fn busy_report(ctx: Context, r: Resource, root: Node) -> Response needs { Calendars } fails { Stop } {
+    let .Some(t) = kid(root, "C:time-range") else { fail stop(400, "Expected a time-range") }
+    let .Some(range) = range_of(t) else { fail stop(400, "Expected a time-range with a start and an end") }
+    let found: Vec<Busy> = []
+    for p in scope(ctx, r) {
+        if r.kind is .Home && p.calendar.transparent { continue }
+        let emails: Vec<str> = []
+        if person_of(ctx, p.owner) is .Some(o) { emails = o.emails.clone() }
+        for e in events_in(p) {
+            let file = parse_ics(e.ics) catch { std.Malformed { .. } => continue }
+            let z = zones_of(file, p.calendar.timezone)
+            let .Some(busy) = busy_of(file, mut z, range, emails) else { fail broken(403, "D:number-of-matches-within-limits", "") }
+            found.append_copy(busy)
+        }
+    }
+    let file = Component { kind: "VCALENDAR", fields: [Field { name: "VERSION", params: "", value: "2.0" }, Field { name: "PRODID", params: "", value: PRODUCT }], kids: [free_busy(range, ctx.now, found, [])] }
+    Response { status: 200, headers: [Header { name: "Content-Type", value: "text/calendar; charset=utf-8" }], body: file.to_ics() }
+}
+
+/// How deep `expand-property` follows links.
+priv const MAX_HOPS: u64 = 4
+
+/// RFC 3253 §3.8: properties, with the links in them replaced by what they lead to.
+priv fn push_expanded(mut out: str, ctx: Context, r: Resource, properties: Vec<Node>, hops: u64) needs { Calendars } {
+    let found: str = ""
+    let missing: str = ""
+    for p in properties {
+        if p.name != "D:property" { continue }
+        let space = attr(p, "namespace")
+        let name = known_name(if space.is_empty() { "DAV:" } else { space }, attr(p, "name"))
+        let .Some(value) = value_of(ctx, r, want_all(), name) else {
+            push_element(mut missing, name, "")
+            continue
+        }
+        if !p.kids.is_empty() && hops < MAX_HOPS && value.starts_with("<D:href>") {
+            let inner: str = ""
+            let links = parse_xml("<D:x$OPEN$value</D:x>") catch { std.Malformed { .. } => continue }
+            for link in links.kids {
+                let at = path_in(ctx, link.text) ?? continue
+                let next = find(ctx, at) catch { Stop { .. } => continue }
+                push_expanded(mut inner, ctx, next, p.kids, hops + 1)
+            }
+            value = inner
+        }
+        push_element(mut found, name, value)
+    }
+    push_response(mut out, r.href, found, missing)
+}
+
+/// Whether a search by name, address or kind finds `p`.
+priv fn found_by(ctx: Context, p: Person, root: Node) -> bool {
+    if root.name == "S:calendarserver-principal-search" {
+        let words = 0u64
+        for n in root.kids {
+            if n.name != "S:search-token" { continue }
+            words += 1
+            let word = std.text.lower(n.text.trim())
+            if !std.text.lower(p.name).contains(word) && !p.emails.any({ e => std.text.lower(e).contains(word) }) { return false }
+        }
+        return words > 0
+    }
+    let any = attr(root, "test") == "anyof"
+    let asked = false
+    for n in root.kids {
+        if n.name != "D:property-search" { continue }
+        let word: str = ""
+        if kid(n, "D:match") is .Some(m) { word = std.text.lower(m.text.trim()) }
+        let .Some(prop) = kid(n, "D:prop") else { continue }
+        for x in prop.kids {
+            let hit = match x.name {
+                "D:displayname" | "S:first-name" | "S:last-name" => std.text.lower(p.name).contains(word),
+                "S:email-address-set" => p.emails.any({ e => std.text.lower(e).contains(word) }),
+                "C:calendar-user-address-set" => p.emails.any({ e => "mailto:${std.text.lower(e)}".contains(word) }) || home_href(ctx, p.id).contains(word),
+                "C:calendar-user-type" => std.text.lower(p.kind) == word,
+                _ => false,
+            }
+            if any && hit { return true }
+            if !any && !hit { return false }
+            asked = true
+        }
+    }
+    asked && !any
+}

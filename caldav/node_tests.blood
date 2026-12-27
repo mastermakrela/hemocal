@@ -1,0 +1,28 @@
+namespace caldav
+
+test "names resolve whatever prefix the client uses" {
+    let root = parse_xml("<?xml version=\"1.0\"?><A:propfind xmlns:A=\"DAV:\"><A:prop><displayname xmlns=\"DAV:\"/><B:x xmlns:B=\"urn:b\" B:k=\"1&amp;2\">a &lt; b<![CDATA[<c>]]></B:x><plain/></A:prop></A:propfind>")?
+    assert root.name == "D:propfind"
+    let .Some(prop) = kid(root, "D:prop") else { fail malformed() }
+    assert prop.kids[0].name == "D:displayname"
+    assert prop.kids[1].name == "{urn:b}x"
+    assert prop.kids[1].text == "a < b<c>"
+    assert attr(prop.kids[1], "k") == "1&2"
+    assert prop.kids[2].name == "{}plain"
+}
+
+test "broken bodies are refused" {
+    for body in ["", "text", "<a>", "<a></b>", "<x:a/>", "<a/><b/>", "<a xmlns:p=\"u\"/><p:b/>"] {
+        assert (try parse_xml(body)).is_err()
+    }
+    let deep: str = ""
+    for _ in 0..70 { deep.push("<a>") }
+    assert (try parse_xml(deep)).is_err()
+}
+
+test "elements outside the four namespaces declare their own" {
+    let out: str = ""
+    push_element(mut out, "{urn:\"b}x", "")
+    push_element(mut out, "D:href", escaped("/a&b/"))
+    assert out == "<X:x xmlns:X=\"urn:&quot;b\"/><D:href>/a&amp;b/</D:href>"
+}

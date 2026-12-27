@@ -1,0 +1,253 @@
+/// The little iCalendar (RFC 5545) a CalDAV server needs: reading fields, and writing a simple event.
+namespace caldav
+
+/// One content line: `DTSTART;TZID=Europe/Berlin:20261224T180000`.
+@derive(Eq, Show)
+pub struct Field {
+    /// Upper case.
+    pub name: str
+    /// Everything between the name and the colon, such as `;TZID=Europe/Berlin`.
+    pub params: str
+    pub value: str
+}
+
+/// A `VCALENDAR`, `VEVENT`, `VALARM`, … with everything in it.
+@derive(Eq, Show)
+pub struct Component {
+    pub kind: str
+    pub fields: Vec<Field>
+    pub kids: Vec<Component>
+}
+
+/// The raw value of the first field called `name`.
+pub fn Component.get(c: Component, name: str) -> Option<str> {
+    for f in c.fields {
+        if f.name == name { return .Some(f.value.clone()) }
+    }
+    .None
+}
+
+/// Replaces every field called `name` with one, or adds it.
+priv fn set_field(mut c: Component, name: str, params: str, value: str) {
+    c.fields.retain { f => f.name != name }
+    c.fields.push(Field { name: name.clone(), params: params.clone(), value: value.clone() })
+}
+
+/// `;NAME=value` pairs of a field. Values keep their quotes off.
+priv fn params_of(f: Field) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let from: u64 = 1
+    let quoted = false
+    for i in 1..f.params.len() + 1 {
+        let end = i == f.params.len()
+        if !end && f.params.byte(i) == '"' { quoted = !quoted }
+        if !end && (quoted || f.params.byte(i) != ';') { continue }
+        let text = f.params[from..i].clone()
+        from = i + 1
+        let cut = text.find("=") catch { NotFound { .. } => continue }
+        out.push((std.text.upper(text[0..cut]), text[cut + 1..].clone().replace("\"", "")))
+    }
+    out
+}
+
+priv fn param(f: Field, name: str) -> Option<str> {
+    for p in params_of(f) {
+        if p.0 == name { return .Some(p.1.clone()) }
+    }
+    .None
+}
+
+/// Sets one parameter, or removes it when `value` is `.None`.
+priv fn set_param(mut f: Field, name: str, value: Option<str>) {
+    let out: str = ""
+    for p in params_of(f) {
+        if p.0 != name { push_param(mut out, p.0, p.1) }
+    }
+    if value is .Some(v) { push_param(mut out, name, v) }
+    f.params = out
+}
+
+priv fn push_param(mut out: str, name: str, value: str) {
+    let quote = if value.contains(":") || value.contains(";") || value.contains(",") { "\"" } else { "" }
+    out.push(";$name=$quote$value$quote")
+}
+
+priv fn unfold(ics: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in ics.split("\n") {
+        let end = if raw.ends_with("\r") { raw.len() - 1 } else { raw.len() }
+        if end == 0 { continue }
+        let first = raw.byte(0)
+        if (first == ' ' || first == '\t') && !out.is_empty() {
+            let last = out.len() - 1
+            out[last].push(raw[1..end])
+        } else {
+            out.push(raw[0..end].clone())
+        }
+    }
+    out
+}
+
+priv fn field_of(line: str) -> Field fails { std.Malformed } {
+    let name_end: u64 = line.len()
+    let quoted = false
+    for i in 0..line.len() {
+        let c = line.byte(i)
+        if c == '"' { quoted = !quoted }
+        if quoted { continue }
+        if c == ';' && name_end == line.len() { name_end = i }
+        if c == ':' {
+            if name_end == line.len() { name_end = i }
+            if name_end == 0 { fail std.Malformed { at: 0 } }
+            return Field {
+                name: std.text.upper(line[0..name_end])
+                params: line[name_end..i].clone()
+                value: line[i + 1..].clone()
+            }
+        }
+    }
+    fail std.Malformed { at: 0 }
+}
+
+priv const PRODUCT: str = "-//caldav//blood//EN"
+
+priv const MAX_NESTING: u64 = 8
+
+/// The `VCALENDAR` in one iCalendar file. Fails when it isn't exactly one, well nested.
+pub fn parse_ics(ics: str) -> Component fails { std.Malformed } {
+    let open: Vec<Component> = []
+    let root: Option<Component> = .None
+    for line in unfold(ics) {
+        if root.is_some() { fail malformed() }
+        let f = field_of(line)?
+        if f.name == "BEGIN" {
+            let kind = std.text.upper(f.value.trim())
+            if open.is_empty() != (kind == "VCALENDAR") || open.len() == MAX_NESTING { fail malformed() }
+            open.push(Component { kind, fields: [], kids: [] })
+        } else if f.name == "END" {
+            let done = open.pop() catch { NotFound { .. } => fail malformed() }
+            if done.kind != std.text.upper(f.value.trim()) { fail malformed() }
+            if open.is_empty() {
+                root = .Some(done)
+            } else {
+                let top = open.len() - 1
+                open[top].kids.push(done)
+            }
+        } else {
+            if open.is_empty() { fail malformed() }
+            let top = open.len() - 1
+            open[top].fields.push(f)
+        }
+    }
+    let .Some(found) = root else { fail malformed() }
+    found
+}
+
+/// The file `c` reads back from.
+pub fn Component.to_ics(c: Component) -> str {
+    let out: str = ""
+    push_component(mut out, c)
+    out
+}
+
+priv fn push_component(mut out: str, c: Component) {
+    push_line(mut out, "BEGIN:${c.kind}")
+    for f in c.fields { push_line(mut out, "${f.name}${f.params}:${f.value}") }
+    for k in c.kids { push_component(mut out, k) }
+    push_line(mut out, "END:${c.kind}")
+}
+
+/// The kind and UID a calendar object is about.
+@derive(Eq, Show)
+priv struct Identity {
+    kind: str
+    uid: str
+}
+
+/// RFC 4791 §4.1: one object holds one UID and one kind of component, besides time zones.
+priv fn identity(root: Component) -> Option<Identity> {
+    let found: Option<Identity> = .None
+    for c in root.kids {
+        if c.kind == "VTIMEZONE" { continue }
+        let uid = c.get("UID") ?? ""
+        if uid.is_empty() { return .None }
+        if found is .Some(first) {
+            if first.uid != uid || first.kind != c.kind { return .None }
+        } else {
+            found = .Some(Identity { kind: c.kind.clone(), uid })
+        }
+    }
+    found
+}
+
+/// An event described by your own data, for calendars that aren't stored as iCalendar files.
+/// `start` and `end` are Unix seconds; an all-day event uses midnight UTC and an exclusive `end`.
+@derive(Eq, Show, std.Json)
+pub struct Entry {
+    pub uid: str
+    pub title: str
+    pub start: i64
+    pub end: i64
+    pub all_day: bool = false
+    pub location: str = ""
+    pub notes: str = ""
+}
+
+priv fn push_padded(mut out: str, n: i64, width: u64) {
+    let digits: str = "$n"
+    for _ in digits.len()..width { out.push("0") }
+    out.push(digits)
+}
+
+priv fn stamp(at: i64, all_day: bool) -> str {
+    let secs = std.i64.rem_floor(at, 86400)
+    let d = std.time.civil_from_days((at - secs) / 86400)
+    let out: str = ""
+    push_padded(mut out, d.year.to_i64(), 4)
+    push_padded(mut out, d.month.to_i64(), 2)
+    push_padded(mut out, d.day.to_i64(), 2)
+    if all_day { return out }
+    out.push("T")
+    push_padded(mut out, secs / 3600, 2)
+    push_padded(mut out, secs / 60 % 60, 2)
+    push_padded(mut out, secs % 60, 2)
+    out.push("Z")
+    out
+}
+
+/// Appends `line` folded to 75 bytes, never inside a character.
+priv fn push_line(mut out: str, line: str) {
+    let at: u64 = 0
+    let room: u64 = 75
+    while line.len() - at > room {
+        let cut = line.floor_char_boundary(at + room)
+        out.push(line[at..cut])
+        out.push("\r\n ")
+        at = cut
+        room = 74
+    }
+    out.push(line[at..])
+    out.push("\r\n")
+}
+
+priv fn push_text(mut out: str, name: str, value: str) {
+    if value.is_empty() { return }
+    let safe = value.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace("\r\n", "\\n").replace("\n", "\\n").replace("\r", "")
+    push_line(mut out, "$name:$safe")
+}
+
+/// The event as [[Calendars]]`.events` returns it, named after its UID.
+pub fn Entry.to_event(e: Entry) -> Event {
+    let kind = if e.all_day { ";VALUE=DATE" } else { "" }
+    let out: str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:$PRODUCT\r\nBEGIN:VEVENT\r\n"
+    push_text(mut out, "UID", e.uid)
+    // The start, not the current time: the file has to stay the same until the event changes.
+    push_line(mut out, "DTSTAMP:${stamp(e.start, false)}")
+    push_line(mut out, "DTSTART$kind:${stamp(e.start, e.all_day)}")
+    push_line(mut out, "DTEND$kind:${stamp(e.end, e.all_day)}")
+    push_text(mut out, "SUMMARY", e.title)
+    push_text(mut out, "LOCATION", e.location)
+    push_text(mut out, "DESCRIPTION", e.notes)
+    out.push("END:VEVENT\r\nEND:VCALENDAR\r\n")
+    Event { name: "${e.uid}.ics", ics: out }
+}
