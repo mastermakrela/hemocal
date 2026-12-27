@@ -73,7 +73,7 @@ header a { font: 1.125rem/1 "Sofia Sans", sans-serif; color: inherit; text-under
 .ev .drop:hover { opacity: 1; background: #0002; }
 
 .said { margin-top: 1.4rem; min-height: 7.4rem; }
-.said h3 { font-size: 1rem; font-weight: 400; color: var(--soft); }
+.said h2 { font: inherit; font-size: 1rem; letter-spacing: normal; color: var(--soft); }
 .said.code { grid-area: 3 / 1; }
 .said.phone { grid-area: 3 / 3; }
 .said p { font-size: 1.3rem; line-height: 1.4; margin-top: .15rem; }
@@ -173,8 +173,8 @@ footer { padding-block: clamp(3.5rem, 8vw, 7rem) 2.5rem; color: var(--soft); fon
       <div class="days" id="days"></div>
       <div class="grid" id="grid"></div>
     </div>
-    <div class="said code"><h3>What your code heard</h3><code id="heard"></code></div>
-    <div class="said phone"><h3>What the calendar app said</h3><p id="said" aria-live="polite"></p>
+    <div class="said code"><h2>What your code heard</h2><code id="heard"></code></div>
+    <div class="said phone"><h2>What the calendar app said</h2><p id="said" aria-live="polite"></p>
       <details><summary>How it really said that</summary><pre id="raw" tabindex="0"></pre></details></div>
   </div>
 
