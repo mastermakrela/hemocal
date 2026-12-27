@@ -30,7 +30,7 @@ blood pkg add github:mastermakrela/hemocal@v0.1.0 --path caldav
 Write a layer for `caldav.Calendars`. Five operations are required:
 
 ```blood
-layer caldav.Calendars.Bins: caldav.Calendars {
+layer app.Bins: caldav.Calendars {
     fn login(user: str, password: str) -> bool { user == "me" && password == "secret" }
 
     fn calendars(_user: str) -> Vec<caldav.Calendar> {
@@ -50,7 +50,7 @@ layer caldav.Calendars.Bins: caldav.Calendars {
 Then answer requests with it:
 
 ```blood
-provide { caldav.Calendars.Bins } {
+provide { app.Bins } {
     let response = caldav.handle(request, caldav.Options { now: unix_seconds })
 }
 ```
