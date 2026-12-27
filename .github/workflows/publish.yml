@@ -38,7 +38,7 @@ jobs:
           mkdir "$RUNNER_TEMP/blood"
           tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
-      - run: blood test
+      - run: blood pkg fetch && blood test
       - run: bun run build && bun test
         working-directory: js
       - run: npm publish
