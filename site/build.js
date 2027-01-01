@@ -95,7 +95,7 @@ for (const [, id] of `${contents}${text}`.matchAll(/href="#([^"]+)"/g)) if (!tex
 await page("index.html", "page.js");
 await page("docs.html", "docs.js", { CONTENTS: contents, TEXT: text });
 await Bun.write(here("dist/docs.md"), source.replace(/^<div class="demo".*$/gm, "(On https://hemocal.mastermakrela.com/docs there's a server to try here.)"));
-for (const file of ["preview.png", "llms.txt"]) await Bun.write(here(`dist/${file}`), Bun.file(here(file)));
+for (const file of ["preview.png", "icon.svg", "favicon.ico", "llms.txt"]) await Bun.write(here(`dist/${file}`), Bun.file(here(file)));
 // Cloudflare names no charset, and browsers then garble everything that isn't ASCII.
 await Bun.write(here("dist/_headers"), "/llms.txt\n  Content-Type: text/plain; charset=utf-8\n/docs.md\n  Content-Type: text/markdown; charset=utf-8\n");
 await Bun.write(here("dist/_redirects"), "/index.md /docs.md 301\n");
