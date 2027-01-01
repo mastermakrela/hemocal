@@ -1,6 +1,6 @@
 {
   "name": "hemocal",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Put your own data in Apple Calendar: a CalDAV server from five JavaScript functions.",
   "keywords": ["caldav", "calendar", "ical", "icalendar", "apple-calendar", "cloudflare-workers", "webassembly"],
   "license": "MIT",
