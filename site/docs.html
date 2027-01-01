@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NAME docs: your own CalDAV server in JavaScript</title>
+<meta name="description" content="From a calendar in one file to one on somebody’s phone, with code to copy and a server to try in the page.">
+<meta property="og:title" content="NAME docs">
+<meta property="og:description" content="From a calendar in one file to one on somebody’s phone, with code to copy and a server to try in the page.">
+<meta property="og:image" content="https://hemocal.mastermakrela.com/preview.png">
+<meta property="og:url" content="https://hemocal.mastermakrela.com/docs">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="describedby" href="/llms.txt">
+<link rel="alternate" type="text/markdown" href="/docs.md">
+<style>
+/* BASE */
+/* A function has the same color everywhere: in the text, in the code and in the demos. */
+.f-login { --c: var(--c0); } .f-calendars { --c: var(--c1); } .f-events { --c: var(--c2); } .f-save { --c: var(--c3); } .f-delete { --c: var(--c4); } .f-changes { --c: var(--c5); } .f-event { --c: var(--c6); }
+
+html { scroll-padding-top: 1.5rem; }
+main { display: grid; grid-template-columns: 15rem minmax(0, 54rem); gap: clamp(2rem, 6vw, 6rem); padding-top: 3rem; }
+.contents { position: sticky; top: 0; align-self: start; max-height: 100vh; overflow-y: auto; margin-left: -.7rem; padding-block: .4rem 2rem; font-size: 1.0625rem; }
+.contents summary { display: none; }
+.contents h2 { font: 700 1.0625rem/1.5 "Sofia Sans", sans-serif; letter-spacing: normal; margin: 1.3rem .7rem .2rem; }
+.contents h2:first-child { margin-top: 0; }
+.contents ul { list-style: none; padding: 0; }
+.contents a { display: block; padding: .22rem .7rem; color: var(--soft); text-decoration: none; border-radius: 4px; }
+.contents a:hover { color: var(--ink); text-decoration: underline; }
+.contents a[aria-current] { background: var(--c0); color: var(--ink); font-weight: 700; }
+
+h1 { font-size: clamp(2.9rem, 2rem + 2.6vw, 4.4rem); }
+section { padding-top: clamp(3.5rem, 7vw, 5.5rem); }
+section:focus { outline: none; }
+h2 { font-size: clamp(2rem, 1.5rem + 1.6vw, 2.9rem); }
+h3 { font-size: 1.35rem; font-weight: 700; margin-top: 2.4rem; }
+.text > p, .text section > p, .text ul { max-width: 38em; margin-top: 1.1rem; }
+.text > p { font-size: 1.25rem; color: var(--soft); }
+.text ul { padding-left: 1.2rem; }
+.text li + li { margin-top: .5rem; }
+:not(pre) > code { font-size: .92em; background: var(--wash); padding: .1em .32em; border-radius: 3px; }
+code[class], pre b { background: color-mix(in srgb, var(--c) 20%, #fff); }
+code[class], pre b { font-weight: 700; }
+pre b { padding: .1em .15em; margin-inline: -.15em; border-radius: 3px; }
+
+.code { position: relative; margin: 1.4rem 0 0; background: var(--wash); }
+.code figcaption { padding: .6rem 1.2rem 0; color: var(--soft); font-size: 1rem; line-height: 1.8rem; }
+.code pre { padding: .6rem 1.2rem 1.1rem; font-size: .92rem; line-height: 1.6; overflow-x: auto; }
+.code button { position: absolute; top: .55rem; right: .55rem; min-height: 1.9rem; padding: .15rem .7rem; background: #fff; border: 1px solid var(--line); border-radius: 4px; font-size: 1rem; line-height: 1.3; }
+.code button:hover { border-color: var(--ink); }
+.code.output { background: none; border-left: 3px solid var(--line); }
+.code.output pre { padding-top: .6rem; padding-bottom: .6rem; }
+.code i { font-style: normal; color: var(--soft); }
+.code s { text-decoration: none; color: #2d4f86; }
+
+.wide { margin-top: 1.4rem; overflow-x: auto; }
+.text table { border-collapse: collapse; width: 100%; }
+.text th { text-align: left; font-weight: 400; color: var(--soft); padding: 0 1.2rem .4rem 0; }
+.text td { vertical-align: top; padding: .65rem 1.2rem .65rem 0; border-top: 1px solid var(--line); }
+.text td:last-child, .text th:last-child { padding-right: 0; }
+.api td:first-child { white-space: nowrap; }
+.api td:first-child span { display: block; color: var(--soft); font-size: 1rem; }
+.api td:nth-child(2) code { background: none; padding: 0; color: var(--soft); }
+.api table { table-layout: fixed; }
+.api th:first-child { width: 22%; }
+.api th:nth-child(2) { width: 26%; }
+.api.functions th:first-child { width: 39%; }
+.api.functions th:nth-child(2) { width: 22%; }
+
+.demo { margin-top: 1.6rem; border: 2px solid var(--ink); border-radius: 4px; }
+.demo p { margin: 0; }
+.modes { border: 0; border-bottom: 1px solid var(--line); padding: .7rem 1.2rem; display: flex; flex-wrap: wrap; gap: .3rem 1.6rem; }
+.modes label { display: flex; align-items: center; gap: .45rem; cursor: pointer; padding-block: .2rem; }
+.modes input { accent-color: var(--ink); width: 1.1rem; height: 1.1rem; margin: 0; }
+.sides { display: grid; grid-template-columns: minmax(13rem, 2fr) minmax(0, 3fr); }
+.sides > div { padding: 1rem 1.2rem 1.2rem; }
+.sides > div + div { border-left: 1px solid var(--line); }
+.who { color: var(--soft); margin-bottom: .6rem !important; }
+.asks { display: grid; gap: .5rem; justify-items: start; }
+.asks button { background: var(--ink); color: #fff; border: 1px solid var(--ink); border-radius: 4px; padding: .5rem .85rem; text-align: left; line-height: 1.3; }
+.asks button:hover { background: #000; }
+.asks button.yours { background: #fff; color: var(--ink); }
+.asks button.yours:hover { background: var(--wash); }
+.demo ol { list-style: none; padding: 0; display: grid; gap: 4px; }
+.demo li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .1rem 1rem; padding: .4rem .7rem; background: color-mix(in srgb, var(--c, var(--line)) 20%, #fff); }
+.demo li + li { margin: 0; }
+.demo li code { background: none; padding: 0; font-size: .92rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+.demo li span { color: var(--ink); }
+.demo li.quiet { background: none; padding-inline: 0; color: var(--soft); }
+.demo .answer { margin-top: .9rem; font-weight: 700; }
+.demo .rows { padding: 0 1.2rem; overflow-x: auto; }
+.demo .rows:empty { display: none; }
+.demo caption { text-align: left; color: var(--soft); padding: .9rem 0 .5rem; }
+.demo th { padding-bottom: .25rem; }
+.demo td { padding-block: .4rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.demo thead { font-size: 1rem; }
+.demo details { border-top: 1px solid var(--line); margin-top: .6rem; padding: .8rem 1.2rem; color: var(--soft); }
+.demo summary { cursor: pointer; width: fit-content; }
+.demo details pre { margin-top: .7rem; background: var(--wash); color: var(--ink); padding: .9rem 1rem; font-size: .8rem; line-height: 1.5; max-height: 20rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+@media (max-width: 60rem) {
+  html { scroll-padding-top: 4.5rem; }
+  main { display: block; padding-top: 1.4rem; }
+  .contents { z-index: 1; max-height: 80vh; margin-inline: calc(-1 * var(--side)); padding: 0 var(--side); background: #fff; border-block: 1px solid var(--line); }
+  .contents summary { display: list-item; padding-block: .7rem; cursor: pointer; }
+  .contents nav { padding-bottom: 1.2rem; margin-inline: -.7rem; }
+  .contents a { padding-block: .4rem; }
+  .text { padding-top: 2rem; }
+}
+@media (max-width: 42rem) {
+  .sides { grid-template-columns: minmax(0, 1fr); }
+  .sides > div + div { border: 0; border-top: 1px solid var(--line); }
+  .code pre { font-size: .82rem; }
+  .code :is(pre, figcaption) { padding-inline: 1rem; }
+  .text .wide thead { position: absolute; clip-path: inset(50%); }
+  .text .wide :is(table, tbody, tr, td) { display: block; }
+  .text .wide tr { border-top: 1px solid var(--line); padding-block: .7rem; }
+  .text .wide td { border: 0; padding: .1rem 0; white-space: normal; width: auto; max-width: none; }
+}
+</style>
+</head>
+<body>
+<header><a href="/">NAME</a> <nav><a href="/docs" aria-current="page">Docs</a> <a href="https://github.com/mastermakrela/hemocal">GitHub</a></nav></header>
+<main>
+<details class="contents" open>
+<summary>On this page</summary>
+<nav aria-label="On this page">CONTENTS</nav>
+</details>
+<div class="text">TEXT</div>
+</main>
+<footer>These docs are also there <a href="/docs.md">as Markdown</a>, and as a <a href="/llms.txt">checklist for coding agents</a>. Every example on this page is tested. Not affiliated with Apple.</footer>
+<div id="status" class="hidden" role="status"></div>
+<script type="module">/* SCRIPT */</script>
+</body>
+</html>

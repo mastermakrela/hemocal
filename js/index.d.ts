@@ -9,6 +9,7 @@ export interface EventFields {
   title?: string | null;
   /** Anything `new Date()` takes. A string without a time zone is read in the server's. */
   start: Date | string | number;
+  /** When it's over. */
   end: Date | string | number;
   /** Then only the dates count, in UTC. `end` is the day after the last one. */
   allDay?: boolean | number | null;
@@ -57,7 +58,21 @@ export interface Calendar {
   order?: string | null;
   timezone?: string | null;
   transparent?: boolean;
-  shares?: { user: string; write?: boolean; name?: string; color?: string; description?: string; order?: string; transparent?: boolean }[];
+  shares?: Share[];
+}
+
+/** One person a calendar is shared with. */
+export interface Share {
+  /** Their user name. */
+  user: string;
+  /** Whether they may change it. */
+  write?: boolean;
+  /** This and the rest are what they chose for themselves. */
+  name?: string;
+  color?: string;
+  description?: string;
+  order?: string;
+  transparent?: boolean;
 }
 
 /** Someone who can sign in, invite others and be invited. */
@@ -65,14 +80,19 @@ export interface Person {
   /** The user name they sign in with. */
   id: string;
   name: string;
+  /** How invitations find them. */
   emails?: string[];
+  /** The default is a person. Rooms can be invited too. */
   kind?: "INDIVIDUAL" | "GROUP" | "RESOURCE" | "ROOM";
 }
 
 /** Where your calendars come from. `user` is the calendar's owner, and may do what is being asked. */
 export interface Calendars {
+  /** Whether the password is right. Runs with every request. */
   login(user: string, password: string): Awaitable<boolean>;
+  /** The user's calendars. */
   calendars(user: string): Awaitable<Calendar[]>;
+  /** Everything in one calendar. */
   events(user: string, calendar: string): Awaitable<(EventFields | EventFile)[]>;
   /**
    * Creates the event or replaces the one with the same `id`. Return `false` to refuse.
@@ -81,7 +101,7 @@ export interface Calendars {
    * one event in the very same moment can both get here, though, and then the last one counts.
    */
   save?(user: string, calendar: string, event: SavedEvent): Awaitable<void | boolean>;
-  /** Return `false` to refuse. */
+  /** Deletes the event. Return `false` to refuse. Only called if there is a `save` too. */
   delete?(user: string, calendar: string, id: string): Awaitable<void | boolean>;
 
   /** One event, when that's cheaper to find than all of them. */
@@ -90,6 +110,7 @@ export interface Calendars {
   changes?(user: string, calendar: string, version: string): Awaitable<{ changed: (string | number)[]; removed: (string | number)[] } | null>;
   /** Creates a calendar or updates the one with the same `id`. Return `false` to refuse. */
   saveCalendar?(user: string, calendar: Calendar): Awaitable<void | boolean>;
+  /** Deletes the calendar and what's in it. Return `false` to refuse. */
   deleteCalendar?(user: string, calendar: string): Awaitable<void | boolean>;
   /**
    * Everyone on this server. Turns on sharing and invitations between them, for which you also need
@@ -117,6 +138,7 @@ export function caldav(calendars: Calendars, options?: Options): (request: Reque
 export interface Account {
   /** Your server's https address, with its `base`. */
   url: string | URL;
+  /** The `user` that `login` will get. */
   user: string;
   /** Make a new one for each device, with `crypto.randomUUID()` for example, so that you can take it back. */
   password: string;

@@ -8,7 +8,7 @@ This page is for coding agents that add hemocal to somebody's app. Read the guid
 
 - **Choose where it runs.** `caldav()` returns a function from `Request` to `Promise<Response>`. The host has to pass on the methods `PROPFIND`, `REPORT`, `PROPPATCH`, `MKCALENDAR`, `PUT` and `DELETE` with their bodies unread. Cloudflare Workers, `Bun.serve`, `Deno.serve` and SvelteKit 2 do. Next.js route handlers answer 405. If the framework is in the way, run the calendar as a separate Worker or server on the same database.
 - **SvelteKit 3 blocks deleting.** Its cross-site check refuses a `DELETE` without an `Origin`. The only setting for it, `csrf: { trustedOrigins: ["*"] }`, turns the check off for the whole app. Ask the user before you do that, or use a separate Worker.
-- **Choose what an event is.** Your own columns keep title, time, place and notes. Alerts, guests, links and repeats are only in `event.ics`. Either store `ics` too and return `{ id, ics }`, or refuse repeating events with `repeats ? false : …`. Otherwise a weekly event is saved as a single one.
+- **Choose what an event is.** Your own columns keep title, time, place and notes. Alerts, guests, links and repeats are only in `event.ics`. Either store `ics` too and return `{ id, ics }`, or refuse repeating events with `repeats ? false : …`. Otherwise a weekly event is saved as a single one. Keep `allDay` too, or refuse it: without it, a whole day becomes one from midnight to midnight UTC.
 - **Choose what people may do.** Leave out `save` and `delete` if they should only look; the calendar is then read-only in their app. If they may move events but not add any, look up the `id` in `save` and return `false` when there's no such row. The app gets a 403 and shows an error. Ask the user if the task doesn't say.
 
 ### Mistakes that are easy to make
@@ -19,7 +19,7 @@ This page is for coding agents that add hemocal to somebody's app. Read the guid
 - **Folders end in a slash.** Don't let the framework redirect `/caldav/` to `/caldav`. In SvelteKit, that's `export const trailingSlash = "ignore"`.
 - **The `id` column has to take text**, unless `save` refuses new events. For a new event the calendar app makes up the id, usually a UUID. Keep it exactly as it comes and make it unique for each calendar. Store `uid` too: a few apps use a different one.
 - **`save` is for new and changed events**, so make it an upsert. Return `false` to refuse, which the app sees as a 403. Throw only for real errors: the app then tries again later.
-- **Check the owner in your queries.** The guide's first example has a single user. With several, filter by `user` in `events`, `save` and `delete`. The app picks the id, so a plain upsert would let one person overwrite another's row; the guide shows how to prevent it.
+- **Check the owner in your queries.** The guide's first example has a single user. With several, filter by `user` in `events`, `save` and `delete`. The app picks the id, so an upsert on `id` alone would let one person overwrite another's row. Make the key the user, the calendar and the id, as in the guide.
 - **Times without a zone are read in the server's zone**, which is UTC on Workers. Store UTC, or return `Date` objects. `save` gets `Date` objects: write them back in the format your column already has. SQLite can't take a `Date`, so use `start.toISOString()` there.
 - **One bad row breaks the whole calendar.** Every event needs an `id`, a `start` and an `end` that `new Date()` can read. Leave out rows without them in the query.
 - **All-day events end on the day after the last one.** Only the UTC dates of `start` and `end` count.
@@ -67,7 +67,7 @@ Use a test calendar for the last two. Then add the account in a real calendar ap
 
 ## Docs
 
-- [Guide](https://hemocal.mastermakrela.com/index.md): The code: a first server, SvelteKit, setup files for phones, signing with a certificate
+- [Guide](https://hemocal.mastermakrela.com/docs.md): The code: a first server, a database, syncing only changes, sharing, setup files for phones, signing with a certificate, hosts, errors, and every function and field
 - [Every function and field](https://raw.githubusercontent.com/mastermakrela/hemocal/main/js/index.d.ts): TypeScript types with comments, also in the package as `index.d.ts`
 
 ## Examples

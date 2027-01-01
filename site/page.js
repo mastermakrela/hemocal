@@ -1,4 +1,5 @@
 import { caldav } from "../js/index.js";
+import { ask, file } from "./client.js";
 
 const $ = (id) => document.getElementById(id);
 const DAY = 864e5, HOUR = 36e5, FIRST = 6, LAST = 20, MOST = 7;
@@ -39,11 +40,9 @@ const XML = 'xmlns="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:S="http:
 let seen, raw;
 
 async function dav(method, path, body, headers = {}) {
-  const response = await server(new Request(`https://cafe.example${path}`, { method, body, headers: { authorization: `Basic ${btoa("cafe:espresso")}`, ...headers } }));
-  const text = await response.text();
-  const shown = Object.entries(headers).map(([k, v]) => `${k}: ${v}\n`).join("");
-  raw = `${method} ${path}\n${shown}\n${body ? `${body.trim()}\n\n` : ""}${response.status}\n${text.replaceAll("><", ">\n<").trim()}`;
-  return { status: response.status, text };
+  const answer = await ask(server, method, path, body, headers);
+  raw = answer.raw;
+  return answer;
 }
 
 const field = (ics, name) => ics.match(new RegExp(`^${name}[^:\r\n]*:(.*)$`, "m"))?.[1].trim() ?? "";
@@ -63,9 +62,6 @@ async function sync() {
   for (const f of found) Object.assign(events.get(f.href) ?? appear(f.href), f);
   arrange();
 }
-
-const stamp = (date) => date.toISOString().replace(/[-:]|\.\d+/g, "");
-const file = (uid, e) => `BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//a small calendar app//EN\r\nBEGIN:VEVENT\r\nUID:${uid}\r\nDTSTAMP:${stamp(new Date())}\r\nDTSTART:${stamp(e.start)}\r\nDTEND:${stamp(e.end)}\r\nSUMMARY:${e.title}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n`;
 
 /* ---------- What each side just said ---------- */
 

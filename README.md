@@ -1,6 +1,7 @@
 # hemocal
 
-**[hemocal.mastermakrela.com](https://hemocal.mastermakrela.com)** has a calendar you can try.
+**[hemocal.mastermakrela.com](https://hemocal.mastermakrela.com)** has a calendar you can try, and the
+**[docs](https://hemocal.mastermakrela.com/docs)** for JavaScript.
 
 A CalDAV server library in [Blood](https://blood-lang.org). Your calendars show up in Apple Calendar
 and your lists in Reminders. You write where they come from; the library speaks the protocol, including repeating
@@ -8,8 +9,8 @@ events, sharing, invitations and free/busy.
 
 - `caldav/` is the library: one function, request in, response out, no I/O.
 - `js/` is the same library for JavaScript, compiled to WebAssembly.
-- `site/` is the landing page. `(cd js && bun run build) && bun site/build.js` puts it, the library
-  included, into `site/dist/index.html`.
+- `site/` is the website. `(cd js && bun run build) && bun site/build.js` puts it into `site/dist`. The docs are
+  written in `site/docs.md`, and `bun test` runs their examples.
 - `worker/` runs it on Cloudflare Workers and keeps the calendars in a Durable Object. It also has a web page
   that shows the calendars and every change as it arrives.
 
@@ -19,8 +20,7 @@ events, sharing, invitations and free/busy.
 bun add hemocal
 ```
 
-[js/README.md](js/README.md) has the five functions you write, and how to run it on Cloudflare Workers, Bun, Deno and
-in SvelteKit.
+The [docs](https://hemocal.mastermakrela.com/docs) go from a first calendar to one on somebody's phone.
 
 ## In Blood
 
@@ -92,7 +92,7 @@ it under Devices without touching the others. That takes the password from `CALD
 
 - **iPhone, iPad and Mac** download a profile with the login in it. Use Safari on iPhone and iPad, then install it in
   Settings. iOS warns that it isn't signed, unless you give the Worker a
-  [certificate](js/README.md#on-somebodys-phone): `bunx wrangler secret put PROFILE_CERTIFICATE < certificate.pem`, and
+  [certificate](https://hemocal.mastermakrela.com/docs#sign-the-profile): `bunx wrangler secret put PROFILE_CERTIFICATE < certificate.pem`, and
   `PROFILE_KEY < key.pem`.
 - **Android** opens the app [DAVx⁵](https://www.davx5.com), or its page in the Play Store. Create the account and turn on
   the calendar there; it then shows up in the phone's own calendar app.
